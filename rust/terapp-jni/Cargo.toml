@@ -1,0 +1,18 @@
+[package]
+name = "terapp-jni"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "terapp_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+terapp-core = { path = "../terapp-core" }
+jni = "0.21"
+serde_json = "1"
+log = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.15"

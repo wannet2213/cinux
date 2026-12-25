@@ -1,0 +1,16 @@
+target/
+android/local.properties
+android/.gradle/
+android/**/build/
+android/app/src/main/jniLibs/arm64-v8a/libterapp_core.so
+android/app/src/main/jniLibs/arm64-v8a/libuml_*.so
+android/app/src/main/assets/initramfs-alpine.cpio.gz
+*.apk
+*.aab
+*.img
+*.raw
+*.qcow2
+*.ext4
+*.ext4.gz
+*.dtb
+.DS_Store

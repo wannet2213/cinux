@@ -1,0 +1,339 @@
+package com.terapp.linux.bridge
+
+import android.util.Log
+import org.json.JSONArray
+import org.json.JSONObject
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+data class BackendStatusInfo(
+    val kind: String,
+    val available: Boolean,
+    val permissionGranted: Boolean,
+    val reason: String,
+    val hint: String
+)
+
+data class DeviceProbeInfo(
+    val arch: String,
+    val cpuCores: Int,
+    val totalRamMb: Long,
+    val hostKernel: String,
+    val androidSdk: Int,
+    val deviceModel: String,
+    val kvmKernelConfig: String,
+    val recommendedBackend: String,
+    val adbGrantCmd: String,
+    val avf: BackendStatusInfo,
+    val kvm: BackendStatusInfo,
+    val uml: BackendStatusInfo,
+    val qemu: BackendStatusInfo
+)
+
+data class DistroEntry(
+    val id: String,
+    val name: String,
+    val family: String,
+    val arch: String,
+    val version: String,
+    val downloadUrl: String?,
+    val fileName: String,
+    val defaultCmdline: String,
+    val defaultMemoryMb: Long,
+    val defaultDiskMb: Long,
+    val notes: String,
+    val downloaded: Boolean = false,
+    val localPath: String? = null
+)
+
+data class VmProfileInfo(
+    val id: String,
+    val name: String,
+    val distroId: String,
+    val backend: String,
+    val vcpus: Int,
+    val memoryMb: Long,
+    val diskSizeMb: Long,
+    val diskPath: String,
+    val kernelPath: String?,
+    val initrdPath: String?,
+    val cmdline: String,
+    val netEnabled: Boolean,
+    val portForwards: String = "3000,5173,8000,8080",
+    val lanExpose: Boolean = false,
+    val status: String
+)
+
+data class StartVmResult(
+    val ok: Boolean,
+    val vmId: String,
+    val activeBackend: String,
+    val message: String,
+    val avfLaunchSpec: String?
+)
+
+data class ActiveVmState(
+    val vmId: String?,
+    val vmName: String?,
+    val backend: String,
+    val status: String,
+    val detail: String?,
+    val cols: Int,
+    val rows: Int
+)
+
+class TerminalSnapshot(
+    val cols: Int,
+    val rows: Int,
+    val cursorCol: Int,
+    val cursorRow: Int,
+    val cursorVisible: Boolean,
+    val altScreen: Boolean,
+    val appCursorKeys: Boolean = false,
+    val bracketedPaste: Boolean = false,
+    val revision: Long,
+    val codepoints: IntArray,
+    val fgColors: IntArray,
+    val bgColors: IntArray,
+    val flags: ByteArray
+) {
+    companion object {
+        const val HEADER_SIZE = 24
+        const val CELL_SIZE = 12
+        const val FLAG_BOLD = 1
+        const val FLAG_ITALIC = 2
+        const val FLAG_UNDERLINE = 4
+        const val MODE_ALT_SCREEN = 1
+        const val MODE_APP_CURSOR = 2
+        const val MODE_BRACKETED_PASTE = 4
+
+        fun decode(bytes: ByteArray): TerminalSnapshot? {
+            if (bytes.size < HEADER_SIZE) return null
+            if (bytes[0] != 'T'.code.toByte() ||
+                bytes[1] != 'E'.code.toByte() ||
+                bytes[2] != 'R'.code.toByte() ||
+                bytes[3] != 'M'.code.toByte()
+            ) {
+                return null
+            }
+            val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            buf.position(4)
+            val version = buf.short.toInt() and 0xFFFF
+            if (version != 1) return null
+            val cols = buf.short.toInt() and 0xFFFF
+            val rows = buf.short.toInt() and 0xFFFF
+            val cursorCol = buf.short.toInt() and 0xFFFF
+            val cursorRow = buf.short.toInt() and 0xFFFF
+            val cursorVisible = buf.get().toInt() != 0
+            val modeFlags = buf.get().toInt() and 0xFF
+            val altScreen = (modeFlags and MODE_ALT_SCREEN) != 0
+            val appCursorKeys = (modeFlags and MODE_APP_CURSOR) != 0
+            val bracketedPaste = (modeFlags and MODE_BRACKETED_PASTE) != 0
+            val revision = buf.long
+
+            val count = cols * rows
+            if (bytes.size != HEADER_SIZE + count * CELL_SIZE) return null
+
+            val cps = IntArray(count)
+            val fgs = IntArray(count)
+            val bgs = IntArray(count)
+            val fls = ByteArray(count)
+
+            var off = HEADER_SIZE
+            for (i in 0 until count) {
+                val cp =
+                    (bytes[off].toInt() and 0xFF) or
+                        ((bytes[off + 1].toInt() and 0xFF) shl 8) or
+                        ((bytes[off + 2].toInt() and 0xFF) shl 16) or
+                        ((bytes[off + 3].toInt() and 0xFF) shl 24)
+                val fr = bytes[off + 4].toInt() and 0xFF
+                val fg = bytes[off + 5].toInt() and 0xFF
+                val fb = bytes[off + 6].toInt() and 0xFF
+                val br = bytes[off + 7].toInt() and 0xFF
+                val bg = bytes[off + 8].toInt() and 0xFF
+                val bb = bytes[off + 9].toInt() and 0xFF
+                cps[i] = cp
+                fgs[i] = (0xFF shl 24) or (fr shl 16) or (fg shl 8) or fb
+                bgs[i] = (0xFF shl 24) or (br shl 16) or (bg shl 8) or bb
+                fls[i] = bytes[off + 10]
+                off += CELL_SIZE
+            }
+
+            return TerminalSnapshot(
+                cols = cols,
+                rows = rows,
+                cursorCol = cursorCol,
+                cursorRow = cursorRow,
+                cursorVisible = cursorVisible,
+                altScreen = altScreen,
+                appCursorKeys = appCursorKeys,
+                bracketedPaste = bracketedPaste,
+                revision = revision,
+                codepoints = cps,
+                fgColors = fgs,
+                bgColors = bgs,
+                flags = fls
+            )
+        }
+    }
+}
+
+object TerAppNative {
+    private const val TAG = "TerApp"
+
+    init {
+        System.loadLibrary("terapp_core")
+        Log.i(TAG, "libterapp_core.so loaded successfully")
+    }
+
+    external fun nativeInit(
+        dataDir: String,
+        nativeLibDir: String,
+        sdkInt: Int,
+        deviceModel: String,
+        avfAvailable: Boolean,
+        avfPermGranted: Boolean,
+        avfReason: String,
+        bundledInitrdPath: String
+    ): String
+
+    external fun nativeProbeJson(): String
+    external fun nativeDistroCatalogJson(): String
+    external fun nativeListVmsJson(): String
+
+    external fun nativeCreateVm(
+        name: String,
+        distroId: String,
+        backend: String,
+        vcpus: Int,
+        memoryMb: Int,
+        diskMb: Int
+    ): String
+
+    external fun nativeDeleteVm(vmId: String): String
+    external fun nativeAttachImage(vmId: String, diskPath: String, kernelPath: String): String
+    external fun nativeExtractAndAttachGzipDisk(vmId: String, gzPath: String, destFileName: String): String
+    external fun nativeRegisterDownloadedDisk(distroId: String, filePath: String): String
+    external fun nativeSetVmNetworking(vmId: String, enabled: Boolean): String
+    external fun nativeSetVmPortForwards(vmId: String, portForwards: String, lanExpose: Boolean): String
+    external fun nativeVisibleText(): String
+    external fun nativeStartVm(vmId: String, backendOverride: String): String
+    external fun nativeStopVm(): String
+    external fun nativeActiveStateJson(): String
+    external fun nativeWriteInput(bytes: ByteArray)
+    external fun nativeResizeTerminal(cols: Int, rows: Int)
+    external fun nativeScrollViewport(deltaLines: Int)
+    external fun nativePollSnapshot(lastRevision: Long): ByteArray?
+    external fun nativeAvfPushOutput(bytes: ByteArray)
+    external fun nativeAvfPollInput(): ByteArray?
+
+    private fun parseBackendStatus(obj: JSONObject): BackendStatusInfo = BackendStatusInfo(
+        kind = obj.optString("kind"),
+        available = obj.optBoolean("available"),
+        permissionGranted = obj.optBoolean("permission_granted"),
+        reason = obj.optString("reason"),
+        hint = obj.optString("hint")
+    )
+
+    fun parseProbe(json: String): DeviceProbeInfo {
+        val o = JSONObject(json)
+        return DeviceProbeInfo(
+            arch = o.optString("arch", "unknown"),
+            cpuCores = o.optInt("cpu_cores", 1),
+            totalRamMb = o.optLong("total_ram_mb", 0),
+            hostKernel = o.optString("host_kernel", "unknown"),
+            androidSdk = o.optInt("android_sdk", 0),
+            deviceModel = o.optString("device_model", "unknown"),
+            kvmKernelConfig = o.optString("kvm_kernel_config", "unknown"),
+            recommendedBackend = o.optString("recommended_backend", "diagnostic_shell"),
+            adbGrantCmd = o.optString("adb_grant_cmd"),
+            avf = parseBackendStatus(o.getJSONObject("avf")),
+            kvm = parseBackendStatus(o.getJSONObject("kvm")),
+            uml = parseBackendStatus(o.getJSONObject("uml")),
+            qemu = parseBackendStatus(o.getJSONObject("qemu"))
+        )
+    }
+
+    fun parseCatalog(json: String): List<DistroEntry> = runCatching {
+        val arr = JSONArray(json)
+        buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    DistroEntry(
+                        id = o.optString("id"),
+                        name = o.optString("name"),
+                        family = o.optString("family"),
+                        arch = o.optString("arch"),
+                        version = o.optString("version"),
+                        downloadUrl = if (o.isNull("download_url")) null else o.optString("download_url"),
+                        fileName = o.optString("file_name"),
+                        defaultCmdline = o.optString("default_cmdline"),
+                        defaultMemoryMb = o.optLong("default_memory_mb", 1024),
+                        defaultDiskMb = o.optLong("default_disk_mb", 4096),
+                        notes = o.optString("notes"),
+                        downloaded = o.optBoolean("downloaded", false),
+                        localPath = if (o.isNull("local_path")) null else o.optString("local_path")
+                    )
+                )
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    fun parseVms(json: String): List<VmProfileInfo> = runCatching {
+        val arr = JSONArray(json)
+        buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    VmProfileInfo(
+                        id = o.optString("id"),
+                        name = o.optString("name"),
+                        distroId = o.optString("distro_id"),
+                        backend = o.optString("backend"),
+                        vcpus = o.optInt("vcpus", 2),
+                        memoryMb = o.optLong("memory_mb", 1024),
+                        diskSizeMb = o.optLong("disk_size_mb", 64),
+                        diskPath = o.optString("disk_path"),
+                        kernelPath = if (o.isNull("kernel_path")) null else o.optString("kernel_path"),
+                        initrdPath = if (o.isNull("initrd_path")) null else o.optString("initrd_path"),
+                        cmdline = o.optString("cmdline"),
+                        netEnabled = o.optBoolean("net_enabled", true),
+                        portForwards = o.optString("port_forwards", "3000,5173,8000,8080"),
+                        lanExpose = o.optBoolean("lan_expose", false),
+                        status = o.optString("status", "stopped")
+                    )
+                )
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    fun parseStartResult(json: String): StartVmResult = runCatching {
+        val o = JSONObject(json)
+        StartVmResult(
+            ok = o.optBoolean("ok"),
+            vmId = o.optString("vm_id"),
+            activeBackend = o.optString("active_backend", "diagnostic_shell"),
+            message = o.optString("message", o.optString("error")),
+            avfLaunchSpec = if (o.isNull("avf_launch_spec")) null else o.optString("avf_launch_spec")
+        )
+    }.getOrElse {
+        StartVmResult(false, "", "diagnostic_shell", it.message ?: "invalid start response", null)
+    }
+
+    fun parseActiveState(json: String): ActiveVmState = runCatching {
+        val o = JSONObject(json)
+        val st = o.optJSONObject("state")
+        ActiveVmState(
+            vmId = if (o.isNull("vm_id")) null else o.optString("vm_id"),
+            vmName = if (o.isNull("vm_name")) null else o.optString("vm_name"),
+            backend = o.optString("backend", "diagnostic_shell"),
+            status = st?.optString("status") ?: "stopped",
+            detail = st?.let { if (it.isNull("detail")) null else it.optString("detail") },
+            cols = o.optInt("terminal_cols", 60),
+            rows = o.optInt("terminal_rows", 24)
+        )
+    }.getOrElse {
+        ActiveVmState("diag", "Recovery Shell", "diagnostic_shell", "stopped", it.message, 60, 24)
+    }
+}

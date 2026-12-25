@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "rust/terapp-term",
+    "rust/terapp-vmm",
+    "rust/terapp-core",
+    "rust/terapp-jni",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"
+strip = "symbols"

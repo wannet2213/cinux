@@ -1,0 +1,502 @@
+package com.terapp.linux.ui.screens
+
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.util.Log
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.DeveloperBoard
+import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextOverflow
+import com.terapp.linux.bridge.ActiveVmState
+import com.terapp.linux.bridge.AvfBackendBridge
+import com.terapp.linux.bridge.DeviceProbeInfo
+import com.terapp.linux.bridge.DistroEntry
+import com.terapp.linux.bridge.TerAppNative
+import com.terapp.linux.bridge.VmProfileInfo
+import com.terapp.linux.service.VmForegroundService
+import com.terapp.linux.ui.theme.TerAppColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+
+private const val TAG = "TerApp"
+private const val BUNDLED_INITRD_ASSET = "initramfs-alpine.cpio"
+
+@Composable
+fun TerAppRoot(autostartVmId: String? = null) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var tab by remember { mutableIntStateOf(0) }
+    var probe by remember { mutableStateOf<DeviceProbeInfo?>(null) }
+    var catalog by remember { mutableStateOf<List<DistroEntry>>(emptyList()) }
+    var vms by remember { mutableStateOf<List<VmProfileInfo>>(emptyList()) }
+    var activeState by remember {
+        mutableStateOf(
+            ActiveVmState("diag", "Recovery Shell", "diagnostic_shell", "running", null, 60, 24)
+        )
+    }
+    var downloadState by remember { mutableStateOf(DownloadProgressState()) }
+
+    var pendingImportVmId by remember { mutableStateOf<String?>(null) }
+    var pendingImportKind by remember { mutableStateOf("disk") }
+
+    fun reloadLists() {
+        runCatching {
+            vms = TerAppNative.parseVms(TerAppNative.nativeListVmsJson())
+            catalog = TerAppNative.parseCatalog(TerAppNative.nativeDistroCatalogJson())
+            activeState = TerAppNative.parseActiveState(TerAppNative.nativeActiveStateJson())
+        }.onFailure { err ->
+            Log.w(TAG, "reloadLists failed: ${err.message}")
+        }
+    }
+
+    fun safeStartService(vmName: String) {
+        runCatching { VmForegroundService.start(context, vmName) }
+            .onFailure { err -> Log.w(TAG, "VmForegroundService.start failed: ${err.message}") }
+    }
+
+    fun safeStopService() {
+        runCatching { VmForegroundService.stop(context) }
+            .onFailure { err -> Log.w(TAG, "VmForegroundService.stop failed: ${err.message}") }
+    }
+
+    fun startVmProfile(vmId: String, vmName: String) {
+        val res = runCatching {
+            TerAppNative.parseStartResult(TerAppNative.nativeStartVm(vmId, "auto"))
+        }.getOrElse { err ->
+            Log.e(TAG, "nativeStartVm failed", err)
+            Toast.makeText(context, err.message ?: "Gagal memulai VM", Toast.LENGTH_LONG).show()
+            return
+        }
+        Log.i(TAG, "startVm($vmId) -> ok=${res.ok} backend=${res.activeBackend} msg=${res.message}")
+        if (res.activeBackend == "avf" && res.avfLaunchSpec != null) {
+            safeStartService(vmName)
+            scope.launch(Dispatchers.IO) {
+                AvfBackendBridge.launchFromSpec(context, res.avfLaunchSpec)
+            }
+        } else if (res.ok && res.vmId != "diag") {
+            safeStartService(vmName)
+        } else if (!res.ok) {
+            Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+        }
+        reloadLists()
+        tab = 0
+    }
+
+    LaunchedEffect(Unit) {
+        val dataDir = File(context.filesDir, "terapp").apply { mkdirs() }
+        val initrdPath = withContext(Dispatchers.IO) {
+            extractBundledInitrd(context, dataDir)
+        }
+        val avfProbe = AvfBackendBridge.probe(context)
+        val probeJson = withContext(Dispatchers.IO) {
+            TerAppNative.nativeInit(
+                dataDir = dataDir.absolutePath,
+                nativeLibDir = context.applicationInfo.nativeLibraryDir,
+                sdkInt = Build.VERSION.SDK_INT,
+                deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}",
+                avfAvailable = avfProbe.available,
+                avfPermGranted = avfProbe.permissionGranted,
+                avfReason = avfProbe.reason,
+                bundledInitrdPath = initrdPath
+            )
+        }
+        probe = TerAppNative.parseProbe(probeJson)
+        catalog = TerAppNative.parseCatalog(TerAppNative.nativeDistroCatalogJson())
+        reloadLists()
+
+        if (!autostartVmId.isNullOrBlank()) {
+            val target = vms.firstOrNull { it.id == autostartVmId }
+            if (target != null) {
+                startVmProfile(target.id, target.name)
+                delay(4000L)
+                val screen = withContext(Dispatchers.Default) { TerAppNative.nativeVisibleText() }
+                Log.i(TAG, "=== AUTOSTART CONSOLE SNAPSHOT ($autostartVmId) ===")
+                screen.lineSequence().filter { it.isNotBlank() }.take(30).forEach { line ->
+                    Log.i(TAG, "VM: $line")
+                }
+            } else {
+                Log.w(TAG, "autostart_vm '$autostartVmId' not found")
+            }
+        }
+    }
+
+    val documentPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        val vmId = pendingImportVmId
+        val kind = pendingImportKind
+        if (uri != null && vmId != null) {
+            scope.launch {
+                val destDir = File(context.filesDir, "terapp/${if (kind == "kernel") "kernels" else "disks"}")
+                destDir.mkdirs()
+                val destFile = File(destDir, "${vmId}-${kind}.bin")
+                downloadState = DownloadProgressState(activeLabel = "Menyalin $kind...")
+                val ok = withContext(Dispatchers.IO) {
+                    copyUriToFile(context, uri, destFile)
+                }
+                if (ok) {
+                    if (kind == "kernel") {
+                        TerAppNative.nativeAttachImage(vmId, "", destFile.absolutePath)
+                    } else {
+                        TerAppNative.nativeAttachImage(vmId, destFile.absolutePath, "")
+                    }
+                    downloadState = DownloadProgressState(statusMessage = "Berhasil impor $kind: ${destFile.name}")
+                    reloadLists()
+                } else {
+                    downloadState = DownloadProgressState(statusMessage = "Gagal menyalin file $kind.")
+                }
+            }
+        }
+    }
+
+    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+
+    Scaffold(
+        modifier = Modifier.imePadding(),
+        containerColor = TerAppColors.Background,
+        bottomBar = {
+            if (!(tab == 0 && imeVisible)) {
+                Column {
+                    HorizontalDivider(color = TerAppColors.Border)
+                    NavigationBar(containerColor = TerAppColors.Surface) {
+                        NavigationBarItem(
+                            selected = tab == 0,
+                            onClick = { tab = 0 },
+                            icon = { Icon(Icons.Default.Terminal, contentDescription = "Terminal") },
+                            label = { Text("Terminal", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = TerAppColors.Cyan,
+                                selectedTextColor = TerAppColors.Cyan,
+                                unselectedIconColor = TerAppColors.TextMuted,
+                                unselectedTextColor = TerAppColors.TextMuted,
+                                indicatorColor = TerAppColors.SurfaceElevated
+                            )
+                        )
+                        NavigationBarItem(
+                            selected = tab == 1,
+                            onClick = {
+                                reloadLists()
+                                tab = 1
+                            },
+                            icon = { Icon(Icons.Default.Dns, contentDescription = "VMs") },
+                            label = { Text("VMs & Image", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = TerAppColors.Cyan,
+                                selectedTextColor = TerAppColors.Cyan,
+                                unselectedIconColor = TerAppColors.TextMuted,
+                                unselectedTextColor = TerAppColors.TextMuted,
+                                indicatorColor = TerAppColors.SurfaceElevated
+                            )
+                        )
+                        NavigationBarItem(
+                            selected = tab == 2,
+                            onClick = { tab = 2 },
+                            icon = { Icon(Icons.Default.DeveloperBoard, contentDescription = "Probe") },
+                            label = { Text("Probe", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = TerAppColors.Cyan,
+                                selectedTextColor = TerAppColors.Cyan,
+                                unselectedIconColor = TerAppColors.TextMuted,
+                                unselectedTextColor = TerAppColors.TextMuted,
+                                indicatorColor = TerAppColors.SurfaceElevated
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    ) { padding ->
+        when (tab) {
+            0 -> TerminalScreen(
+                activeState = activeState,
+                onBootLinux = {
+                    val readyDiskVm = vms.firstOrNull {
+                        it.id != "alpine-uml-instant" && it.diskPath.isNotBlank() && File(it.diskPath).let { f -> f.exists() && f.length() >= 16L * 1024L * 1024L }
+                    }
+                    val preferred = readyDiskVm ?: vms.firstOrNull { it.id == "alpine-uml-instant" } ?: vms.firstOrNull()
+                    if (preferred != null) {
+                        startVmProfile(preferred.id, preferred.name)
+                    } else {
+                        Toast.makeText(context, "Belum ada profil VM Linux.", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onStopVm = {
+                    AvfBackendBridge.stop()
+                    runCatching { TerAppNative.nativeStopVm() }
+                    safeStopService()
+                    reloadLists()
+                },
+                onRefreshState = { reloadLists() },
+                modifier = Modifier.padding(padding)
+            )
+            1 -> VmManagerScreen(
+                vms = vms,
+                catalog = catalog,
+                activeState = activeState,
+                downloadState = downloadState,
+                onCreateVm = { name, distroId, backend, vcpus, memMb, diskMb ->
+                    runCatching {
+                        TerAppNative.nativeCreateVm(name, distroId, backend, vcpus, memMb, diskMb)
+                    }.onSuccess {
+                        reloadLists()
+                        Toast.makeText(context, "VM '$name' dibuat", Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Log.e(TAG, "nativeCreateVm failed", err)
+                        Toast.makeText(context, "Gagal membuat VM: ${err.message}", Toast.LENGTH_LONG).show()
+                    }
+                },
+                onStartVm = { vm -> startVmProfile(vm.id, vm.name) },
+                onStopVm = {
+                    AvfBackendBridge.stop()
+                    runCatching { TerAppNative.nativeStopVm() }
+                    safeStopService()
+                    reloadLists()
+                },
+                onDeleteVm = { vmId ->
+                    TerAppNative.nativeDeleteVm(vmId)
+                    reloadLists()
+                },
+                onToggleNet = { vmId, enabled ->
+                    TerAppNative.nativeSetVmNetworking(vmId, enabled)
+                    reloadLists()
+                },
+                onSavePortForwards = { vmId, portForwards, lanExpose ->
+                    val raw = runCatching {
+                        TerAppNative.nativeSetVmPortForwards(vmId, portForwards, lanExpose)
+                    }.getOrElse { err ->
+                        Log.e(TAG, "nativeSetVmPortForwards failed", err)
+                        return@VmManagerScreen (err.message ?: "Gagal menyimpan port forward.")
+                    }
+                    val obj = runCatching { JSONObject(raw) }.getOrNull()
+                    if (obj?.optBoolean("ok", false) == true) {
+                        reloadLists()
+                        val msg = if (activeState.vmId == vmId && activeState.status == "running") {
+                            "Port forward tersimpan. Restart VM agar aktif."
+                        } else {
+                            "Port forward tersimpan"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        null
+                    } else {
+                        obj?.optString("error")?.takeIf { it.isNotBlank() }
+                            ?: "Format port forward tidak valid."
+                    }
+                },
+                onImportDisk = { vmId ->
+                    pendingImportVmId = vmId
+                    pendingImportKind = "disk"
+                    documentPicker.launch(arrayOf("*/*"))
+                },
+                onImportKernel = { vmId ->
+                    pendingImportVmId = vmId
+                    pendingImportKind = "kernel"
+                    documentPicker.launch(arrayOf("*/*"))
+                },
+                onBootCatalog = { entry ->
+                    val vm = vms.firstOrNull { it.distroId == entry.id || it.id == entry.id }
+                    if (vm != null) {
+                        startVmProfile(vm.id, vm.name)
+                    } else if (!entry.localPath.isNullOrBlank()) {
+                        scope.launch {
+                            val regJson = withContext(Dispatchers.IO) {
+                                TerAppNative.nativeRegisterDownloadedDisk(entry.id, entry.localPath)
+                            }
+                            reloadLists()
+                            val created = runCatching { JSONObject(regJson).optJSONObject("vm") }.getOrNull()
+                            val vmId = created?.optString("id") ?: entry.id
+                            val vmName = created?.optString("name") ?: entry.name
+                            startVmProfile(vmId, vmName)
+                        }
+                    } else {
+                        Toast.makeText(context, "Profil VM untuk ${entry.name} belum tersedia.", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onDownloadDistro = { entry ->
+                    val url = entry.downloadUrl ?: return@VmManagerScreen
+                    scope.launch {
+                        val dlDir = File(context.filesDir, "terapp/downloads").apply { mkdirs() }
+                        val dest = File(dlDir, entry.fileName)
+                        val partFile = File(dlDir, "${entry.fileName}.part")
+                        downloadState = DownloadProgressState(activeLabel = "Mengunduh ${entry.fileName}...")
+                        val ok = withContext(Dispatchers.IO) {
+                            val dlOk = downloadFile(url, partFile) { got, total ->
+                                scope.launch(Dispatchers.Main) {
+                                    downloadState = DownloadProgressState(
+                                        activeLabel = "Mengunduh ${entry.fileName}",
+                                        downloadedBytes = got,
+                                        totalBytes = total
+                                    )
+                                }
+                            }
+                            if (dlOk) {
+                                if (dest.exists()) dest.delete()
+                                partFile.renameTo(dest)
+                            } else {
+                                partFile.delete()
+                                false
+                            }
+                        }
+                        if (!ok) {
+                            downloadState = DownloadProgressState(statusMessage = "Unduhan gagal. Periksa koneksi internet.")
+                            return@launch
+                        }
+
+                        if (entry.fileName.endsWith(".gz")) {
+                            val existing = vms.firstOrNull { it.distroId == entry.id }
+                            val targetVmId = existing?.id ?: run {
+                                val createJson = TerAppNative.nativeCreateVm(
+                                    entry.name,
+                                    entry.id,
+                                    "uml_arm64",
+                                    1,
+                                    entry.defaultMemoryMb.toInt(),
+                                    entry.defaultDiskMb.toInt()
+                                )
+                                JSONObject(createJson).optJSONObject("vm")?.optString("id")
+                            }
+                            if (targetVmId.isNullOrEmpty()) {
+                                downloadState = DownloadProgressState(statusMessage = "Gagal menyiapkan profil VM.")
+                                return@launch
+                            }
+                            downloadState = DownloadProgressState(activeLabel = "Mengekstrak Debian ext4 (Rust flate2)...")
+                            val extractJson = withContext(Dispatchers.IO) {
+                                TerAppNative.nativeExtractAndAttachGzipDisk(
+                                    targetVmId,
+                                    dest.absolutePath,
+                                    entry.fileName.removeSuffix(".gz")
+                                )
+                            }
+                            dest.delete()
+                            val extractOk = JSONObject(extractJson).optBoolean("ok", false)
+                            reloadLists()
+                            downloadState = if (extractOk) {
+                                DownloadProgressState(statusMessage = "Siap boot: ${entry.name}")
+                            } else {
+                                DownloadProgressState(
+                                    statusMessage = "Gagal ekstrak: ${JSONObject(extractJson).optString("error")}"
+                                )
+                            }
+                        } else {
+                            downloadState = DownloadProgressState(activeLabel = "Mendaftarkan image ${entry.fileName}...")
+                            val regJson = withContext(Dispatchers.IO) {
+                                TerAppNative.nativeRegisterDownloadedDisk(entry.id, dest.absolutePath)
+                            }
+                            val regOk = runCatching { JSONObject(regJson).optBoolean("ok", false) }.getOrDefault(false)
+                            reloadLists()
+                            if (regOk) {
+                                downloadState = DownloadProgressState(statusMessage = "Siap boot: ${entry.name}")
+                                Toast.makeText(context, "Siap boot: ${entry.name}", Toast.LENGTH_LONG).show()
+                            } else {
+                                val errMsg = runCatching { JSONObject(regJson).optString("error") }.getOrDefault("unknown error")
+                                downloadState = DownloadProgressState(statusMessage = "Gagal mendaftarkan image: $errMsg")
+                            }
+                        }
+                    }
+                },
+                modifier = Modifier.padding(padding)
+            )
+            2 -> ProbeScreen(
+                probe = probe,
+                modifier = Modifier.padding(padding)
+            )
+        }
+    }
+}
+
+private fun extractBundledInitrd(context: Context, dataDir: File): String {
+    val outFile = File(File(dataDir, "initramfs").apply { mkdirs() }, BUNDLED_INITRD_ASSET)
+    if (outFile.exists() && outFile.length() > 1024) {
+        return outFile.absolutePath
+    }
+    return runCatching {
+        context.assets.open(BUNDLED_INITRD_ASSET).use { input ->
+            FileOutputStream(outFile).use { output ->
+                input.copyTo(output, bufferSize = 32 * 1024)
+            }
+        }
+        Log.i(TAG, "Extracted bundled initrd -> ${outFile.absolutePath} (${outFile.length()} bytes)")
+        outFile.absolutePath
+    }.onFailure { err ->
+        Log.e(TAG, "Failed extracting bundled initrd '$BUNDLED_INITRD_ASSET'", err)
+    }.getOrDefault("")
+}
+
+private fun copyUriToFile(context: Context, uri: Uri, dest: File): Boolean = runCatching {
+    context.contentResolver.openInputStream(uri)?.use { input ->
+        FileOutputStream(dest).use { output ->
+            input.copyTo(output, bufferSize = 64 * 1024)
+        }
+    } ?: return false
+    true
+}.getOrDefault(false)
+
+private fun downloadFile(
+    urlStr: String,
+    dest: File,
+    onProgress: (Long, Long) -> Unit
+): Boolean = runCatching {
+    val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 15_000
+        readTimeout = 30_000
+        instanceFollowRedirects = true
+    }
+    conn.connect()
+    if (conn.responseCode !in 200..299) return false
+    val total = conn.contentLengthLong.coerceAtLeast(0L)
+    var copied = 0L
+    var lastReport = 0L
+    conn.inputStream.use { input ->
+        FileOutputStream(dest).use { output ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                output.write(buf, 0, n)
+                copied += n
+                val now = System.currentTimeMillis()
+                if (now - lastReport > 250) {
+                    lastReport = now
+                    onProgress(copied, total)
+                }
+            }
+        }
+    }
+    onProgress(copied, total)
+    true
+}.getOrDefault(false)

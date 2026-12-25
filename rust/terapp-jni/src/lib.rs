@@ -1,0 +1,399 @@
+use jni::objects::{JByteArray, JClass, JString};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
+use jni::JNIEnv;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use terapp_core::{BackendKind, ProbeInput, TerAppRuntime};
+
+static RUNTIME: OnceLock<TerAppRuntime> = OnceLock::new();
+
+fn jstr(env: &mut JNIEnv, s: JString) -> String {
+    env.get_string(&s)
+        .map(|v| v.into())
+        .unwrap_or_default()
+}
+
+fn to_jstring(env: &mut JNIEnv, val: &str) -> jstring {
+    env.new_string(val)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+fn err_json(msg: &str) -> String {
+    serde_json::json!({ "ok": false, "error": msg }).to_string()
+}
+
+fn init_logger() {
+    #[cfg(target_os = "android")]
+    {
+        let _ = android_logger::init_once(
+            android_logger::Config::default()
+                .with_max_level(log::LevelFilter::Info)
+                .with_tag("terapp_core"),
+        );
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeInit(
+    mut env: JNIEnv,
+    _cls: JClass,
+    data_dir: JString,
+    native_lib_dir: JString,
+    sdk_int: jint,
+    device_model: JString,
+    avf_available: jboolean,
+    avf_perm_granted: jboolean,
+    avf_reason: JString,
+    bundled_initrd_path: JString,
+) -> jstring {
+    init_logger();
+    let input = ProbeInput {
+        native_lib_dir: jstr(&mut env, native_lib_dir),
+        sdk_int,
+        device_model: jstr(&mut env, device_model),
+        avf_available: avf_available != 0,
+        avf_perm_granted: avf_perm_granted != 0,
+        avf_reason: jstr(&mut env, avf_reason),
+    };
+    let dir = PathBuf::from(jstr(&mut env, data_dir));
+    let initrd_raw = jstr(&mut env, bundled_initrd_path);
+    let initrd = if initrd_raw.is_empty() {
+        None
+    } else {
+        Some(initrd_raw)
+    };
+    let rt = RUNTIME.get_or_init(|| TerAppRuntime::init(dir, input, initrd));
+    let out = serde_json::to_string(rt.probe()).unwrap_or_else(|e| err_json(&e.to_string()));
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeProbeJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = match RUNTIME.get() {
+        Some(rt) => serde_json::to_string(rt.probe()).unwrap_or_else(|e| err_json(&e.to_string())),
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeDistroCatalogJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = match RUNTIME.get() {
+        Some(rt) => {
+            serde_json::to_string(&rt.distro_catalog()).unwrap_or_else(|e| err_json(&e.to_string()))
+        }
+        None => serde_json::to_string(&terapp_core::builtin_distro_catalog())
+            .unwrap_or_else(|_| "[]".into()),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeListVmsJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = match RUNTIME.get() {
+        Some(rt) => {
+            serde_json::to_string(&rt.list_vms()).unwrap_or_else(|e| err_json(&e.to_string()))
+        }
+        None => "[]".into(),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeCreateVm(
+    mut env: JNIEnv,
+    _cls: JClass,
+    name: JString,
+    distro_id: JString,
+    backend: JString,
+    vcpus: jint,
+    memory_mb: jint,
+    disk_mb: jint,
+) -> jstring {
+    let name = jstr(&mut env, name);
+    let distro_id = jstr(&mut env, distro_id);
+    let backend = BackendKind::from_str_lossy(&jstr(&mut env, backend));
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.create_vm(
+            &name,
+            &distro_id,
+            backend,
+            vcpus.max(1) as u32,
+            memory_mb.max(128) as u64,
+            disk_mb.max(64) as u64,
+        ) {
+            Ok(vm) => serde_json::json!({ "ok": true, "vm": vm }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeDeleteVm(
+    mut env: JNIEnv,
+    _cls: JClass,
+    vm_id: JString,
+) -> jstring {
+    let id = jstr(&mut env, vm_id);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.delete_vm(&id) {
+            Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeAttachImage(
+    mut env: JNIEnv,
+    _cls: JClass,
+    vm_id: JString,
+    disk_path: JString,
+    kernel_path: JString,
+) -> jstring {
+    let id = jstr(&mut env, vm_id);
+    let disk = jstr(&mut env, disk_path);
+    let kernel = jstr(&mut env, kernel_path);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.attach_image(&id, &disk, &kernel) {
+            Ok(vm) => serde_json::json!({ "ok": true, "vm": vm }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeStartVm(
+    mut env: JNIEnv,
+    _cls: JClass,
+    vm_id: JString,
+    backend_override: JString,
+) -> jstring {
+    let id = jstr(&mut env, vm_id);
+    let ov = BackendKind::from_str_lossy(&jstr(&mut env, backend_override));
+    let out = match RUNTIME.get() {
+        Some(rt) => {
+            let resp = if id == "diag" || ov == BackendKind::DiagnosticShell {
+                rt.start_diagnostic_shell()
+            } else {
+                rt.start_vm(&id, ov)
+            };
+            serde_json::to_string(&resp).unwrap_or_else(|e| err_json(&e.to_string()))
+        }
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeStopVm(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    if let Some(rt) = RUNTIME.get() {
+        rt.stop_vm();
+        let resp = rt.start_diagnostic_shell();
+        let out = serde_json::to_string(&resp).unwrap_or_else(|e| err_json(&e.to_string()));
+        to_jstring(&mut env, &out)
+    } else {
+        to_jstring(&mut env, &err_json("runtime not initialized"))
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeActiveStateJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = match RUNTIME.get() {
+        Some(rt) => {
+            serde_json::to_string(&rt.active_state()).unwrap_or_else(|e| err_json(&e.to_string()))
+        }
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeWriteInput(
+    env: JNIEnv,
+    _cls: JClass,
+    bytes: JByteArray,
+) {
+    if let (Some(rt), Ok(buf)) = (RUNTIME.get(), env.convert_byte_array(bytes)) {
+        rt.write_input(&buf);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeResizeTerminal(
+    _env: JNIEnv,
+    _cls: JClass,
+    cols: jint,
+    rows: jint,
+) {
+    if let Some(rt) = RUNTIME.get() {
+        rt.resize_terminal(cols.max(1) as usize, rows.max(1) as usize);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeScrollViewport(
+    _env: JNIEnv,
+    _cls: JClass,
+    delta_lines: jint,
+) {
+    if let Some(rt) = RUNTIME.get() {
+        rt.scroll_viewport(delta_lines as isize);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativePollSnapshot(
+    env: JNIEnv,
+    _cls: JClass,
+    last_revision: jlong,
+) -> jbyteArray {
+    let Some(rt) = RUNTIME.get() else {
+        return std::ptr::null_mut();
+    };
+    let Some(bytes) = rt.poll_snapshot(last_revision as u64) else {
+        return std::ptr::null_mut();
+    };
+    env.byte_array_from_slice(&bytes)
+        .map(|a| a.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeAvfPushOutput(
+    env: JNIEnv,
+    _cls: JClass,
+    bytes: JByteArray,
+) {
+    if let (Some(rt), Ok(buf)) = (RUNTIME.get(), env.convert_byte_array(bytes)) {
+        rt.avf_push_output(&buf);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeAvfPollInput(
+    env: JNIEnv,
+    _cls: JClass,
+) -> jbyteArray {
+    let Some(rt) = RUNTIME.get() else {
+        return std::ptr::null_mut();
+    };
+    let Some(bytes) = rt.avf_poll_input() else {
+        return std::ptr::null_mut();
+    };
+    env.byte_array_from_slice(&bytes)
+        .map(|a| a.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeExtractAndAttachGzipDisk(
+    mut env: JNIEnv,
+    _cls: JClass,
+    vm_id: JString,
+    gz_path: JString,
+    dest_file_name: JString,
+) -> jstring {
+    let id = jstr(&mut env, vm_id);
+    let gz = jstr(&mut env, gz_path);
+    let dest = jstr(&mut env, dest_file_name);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.extract_and_attach_gzip_disk(&id, &gz, &dest) {
+            Ok(vm) => serde_json::json!({ "ok": true, "vm": vm }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeVisibleText(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = match RUNTIME.get() {
+        Some(rt) => rt.visible_text(),
+        None => String::new(),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeSetVmNetworking(
+    mut env: JNIEnv,
+    _cls: JClass,
+    vm_id: JString,
+    enabled: jboolean,
+) -> jstring {
+    let id = jstr(&mut env, vm_id);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.set_vm_networking(&id, enabled != 0) {
+            Ok(vm) => serde_json::json!({ "ok": true, "vm": vm }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeSetVmPortForwards(
+    mut env: JNIEnv,
+    _cls: JClass,
+    vm_id: JString,
+    port_forwards: JString,
+    lan_expose: jboolean,
+) -> jstring {
+    let id = jstr(&mut env, vm_id);
+    let ports = jstr(&mut env, port_forwards);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.set_vm_port_forwards(&id, &ports, lan_expose != 0) {
+            Ok(vm) => serde_json::json!({ "ok": true, "vm": vm }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeRegisterDownloadedDisk(
+    mut env: JNIEnv,
+    _cls: JClass,
+    distro_id: JString,
+    file_path: JString,
+) -> jstring {
+    let distro = jstr(&mut env, distro_id);
+    let path = jstr(&mut env, file_path);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.register_downloaded_disk(&distro, &path) {
+            Ok(vm) => serde_json::json!({ "ok": true, "vm": vm }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
