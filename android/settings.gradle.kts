@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "TerApp"
+rootProject.name = "Cinux"
 include(":app")

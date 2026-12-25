@@ -1,4 +1,4 @@
-package com.terapp.linux.ui.screens
+package com.cinux.linux.ui.screens
 
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -35,10 +35,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.terapp.linux.bridge.BackendStatusInfo
-import com.terapp.linux.bridge.DeviceProbeInfo
-import com.terapp.linux.ui.theme.MonoFont
-import com.terapp.linux.ui.theme.TerAppColors
+import com.cinux.linux.bridge.BackendStatusInfo
+import com.cinux.linux.bridge.DeviceProbeInfo
+import com.cinux.linux.ui.theme.MonoFont
+import com.cinux.linux.ui.theme.TerAppColors
 
 @Composable
 fun ProbeScreen(
@@ -60,7 +60,7 @@ fun ProbeScreen(
             fontWeight = FontWeight.Bold
         )
         Text(
-            "Deteksi langsung oleh Rust core engine (terapp-core)",
+            "Deteksi langsung oleh Rust core engine (Cinux Core)",
             color = TerAppColors.TextMuted,
             fontSize = 12.sp
         )

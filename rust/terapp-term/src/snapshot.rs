@@ -74,8 +74,14 @@ pub fn encode_snapshot(term: &TerminalEmulator) -> Vec<u8> {
                 if (cell.flags & flags::INVERSE) != 0 {
                     std::mem::swap(&mut fg, &mut bg);
                 }
-                if (cell.flags & flags::DIM) != 0 {
-                    fg = [fg[0] / 2, fg[1] / 2, fg[2] / 2];
+                if (cell.flags & flags::HIDDEN) != 0 {
+                    fg = bg;
+                } else if (cell.flags & flags::DIM) != 0 {
+                    fg = [
+                        ((fg[0] as u16 * 2) / 3) as u8,
+                        ((fg[1] as u16 * 2) / 3) as u8,
+                        ((fg[2] as u16 * 2) / 3) as u8,
+                    ];
                 }
                 out.extend_from_slice(&(cell.ch as u32).to_le_bytes());
                 out.extend_from_slice(&fg);

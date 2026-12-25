@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const ADB_AVF_GRANT_CMD: &str =
-    "adb shell pm grant com.terapp.linux android.permission.MANAGE_VIRTUAL_MACHINE";
+    "adb shell pm grant com.cinux.linux android.permission.MANAGE_VIRTUAL_MACHINE";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackendStatus {

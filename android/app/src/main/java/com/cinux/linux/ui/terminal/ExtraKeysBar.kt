@@ -1,4 +1,4 @@
-package com.terapp.linux.ui.terminal
+package com.cinux.linux.ui.terminal
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -30,8 +30,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.terapp.linux.ui.theme.MonoFont
-import com.terapp.linux.ui.theme.TerAppColors
+import com.cinux.linux.ui.theme.MonoFont
+import com.cinux.linux.ui.theme.TerAppColors
 
 private data class ExtraKey(
     val label: String,
@@ -150,7 +150,9 @@ fun ExtraKeysBar(
     onClearModifiers: () -> Unit,
     onPaste: () -> Unit,
     onSendBytes: (ByteArray) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    hasSelection: Boolean = false,
+    onCopy: () -> Unit = {}
 ) {
     var fnPage by remember { mutableStateOf(false) }
     val rows = if (fnPage) FN_KEY_ROWS else MAIN_KEY_ROWS
@@ -171,21 +173,26 @@ fun ExtraKeysBar(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     rowKeys.forEach { key ->
+                        val isCopySlot = key.action == "paste" && hasSelection
+                        val displayLabel = if (isCopySlot) "COPY" else key.label
                         val active = (key.action == "ctrl" && ctrlActive) ||
                             (key.action == "alt" && altActive) ||
                             (key.action == "fn" && fnPage)
                         val bg = when {
                             active -> TerAppColors.Cyan
+                            isCopySlot -> TerAppColors.Emerald.copy(alpha = 0.16f)
                             key.isAccentDanger -> TerAppColors.Error.copy(alpha = 0.12f)
                             else -> TerAppColors.SurfaceElevated
                         }
                         val borderColor = when {
                             active -> TerAppColors.Cyan
+                            isCopySlot -> TerAppColors.Emerald.copy(alpha = 0.55f)
                             key.isAccentDanger -> TerAppColors.Error.copy(alpha = 0.45f)
                             else -> TerAppColors.Border
                         }
                         val fg = when {
                             active -> TerAppColors.Background
+                            isCopySlot -> TerAppColors.Emerald
                             key.isAccentDanger -> TerAppColors.Error
                             else -> TerAppColors.TextPrimary
                         }
@@ -206,7 +213,7 @@ fun ExtraKeysBar(
                                         "ctrl" -> onToggleCtrl()
                                         "alt" -> onToggleAlt()
                                         "fn" -> fnPage = !fnPage
-                                        "paste" -> onPaste()
+                                        "paste" -> if (isCopySlot) onCopy() else onPaste()
                                         else -> key.bytes?.let { raw ->
                                             val payload = applyModifiersToExtraKey(
                                                 raw = raw,
@@ -225,11 +232,11 @@ fun ExtraKeysBar(
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = key.label,
+                                text = displayLabel,
                                 color = fg,
                                 fontSize = 10.sp,
                                 fontFamily = MonoFont,
-                                fontWeight = if (active || key.isAccentDanger) FontWeight.Bold else FontWeight.Medium,
+                                fontWeight = if (active || isCopySlot || key.isAccentDanger) FontWeight.Bold else FontWeight.Medium,
                                 maxLines = 1,
                                 softWrap = false,
                                 overflow = TextOverflow.Clip

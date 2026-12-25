@@ -1,11 +1,11 @@
-package com.terapp.linux
+package com.cinux.linux
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import com.terapp.linux.ui.screens.TerAppRoot
-import com.terapp.linux.ui.theme.TerAppTheme
+import com.cinux.linux.ui.screens.TerAppRoot
+import com.cinux.linux.ui.theme.TerAppTheme
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {

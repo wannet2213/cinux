@@ -1,4 +1,4 @@
-package com.terapp.linux.bridge
+package com.cinux.linux.bridge
 
 import android.util.Log
 import org.json.JSONArray
@@ -61,6 +61,17 @@ data class VmProfileInfo(
     val netEnabled: Boolean,
     val portForwards: String = "3000,5173,8000,8080",
     val lanExpose: Boolean = false,
+    val hostname: String = "cinux",
+    val guestIp: String = "10.0.2.15",
+    val gatewayIp: String = "10.0.2.2",
+    val dnsServers: String = "1.1.1.1,8.8.8.8",
+    val macAddress: String = "02:00:00:00:00:01",
+    val isolateHostLoopback: Boolean = false,
+    val diskReadonly: Boolean = false,
+    val sharedFolderEnabled: Boolean = true,
+    val autoBootstrap: Boolean = true,
+    val extraEnv: String = "",
+    val startupCmd: String = "",
     val status: String
 )
 
@@ -82,16 +93,22 @@ data class ActiveVmState(
     val rows: Int
 )
 
+data class ClipboardEventInfo(
+    val op: String,
+    val selection: String,
+    val text: String
+)
+
 class TerminalSnapshot(
     val cols: Int,
     val rows: Int,
-    val cursorCol: Int,
-    val cursorRow: Int,
-    val cursorVisible: Boolean,
-    val altScreen: Boolean,
-    val appCursorKeys: Boolean = false,
-    val bracketedPaste: Boolean = false,
-    val revision: Long,
+    var cursorCol: Int,
+    var cursorRow: Int,
+    var cursorVisible: Boolean,
+    var altScreen: Boolean,
+    var appCursorKeys: Boolean = false,
+    var bracketedPaste: Boolean = false,
+    var revision: Long,
     val codepoints: IntArray,
     val fgColors: IntArray,
     val bgColors: IntArray,
@@ -107,7 +124,9 @@ class TerminalSnapshot(
         const val MODE_APP_CURSOR = 2
         const val MODE_BRACKETED_PASTE = 4
 
-        fun decode(bytes: ByteArray): TerminalSnapshot? {
+        fun decode(bytes: ByteArray): TerminalSnapshot? = decodeInto(bytes, null)
+
+        fun decodeInto(bytes: ByteArray, reuse: TerminalSnapshot?): TerminalSnapshot? {
             if (bytes.size < HEADER_SIZE) return null
             if (bytes[0] != 'T'.code.toByte() ||
                 bytes[1] != 'E'.code.toByte() ||
@@ -134,10 +153,42 @@ class TerminalSnapshot(
             val count = cols * rows
             if (bytes.size != HEADER_SIZE + count * CELL_SIZE) return null
 
-            val cps = IntArray(count)
-            val fgs = IntArray(count)
-            val bgs = IntArray(count)
-            val fls = ByteArray(count)
+            val target = if (
+                reuse != null &&
+                reuse.cols == cols &&
+                reuse.rows == rows &&
+                reuse.codepoints.size == count
+            ) {
+                reuse.cursorCol = cursorCol
+                reuse.cursorRow = cursorRow
+                reuse.cursorVisible = cursorVisible
+                reuse.altScreen = altScreen
+                reuse.appCursorKeys = appCursorKeys
+                reuse.bracketedPaste = bracketedPaste
+                reuse.revision = revision
+                reuse
+            } else {
+                TerminalSnapshot(
+                    cols = cols,
+                    rows = rows,
+                    cursorCol = cursorCol,
+                    cursorRow = cursorRow,
+                    cursorVisible = cursorVisible,
+                    altScreen = altScreen,
+                    appCursorKeys = appCursorKeys,
+                    bracketedPaste = bracketedPaste,
+                    revision = revision,
+                    codepoints = IntArray(count),
+                    fgColors = IntArray(count),
+                    bgColors = IntArray(count),
+                    flags = ByteArray(count)
+                )
+            }
+
+            val cps = target.codepoints
+            val fgs = target.fgColors
+            val bgs = target.bgColors
+            val fls = target.flags
 
             var off = HEADER_SIZE
             for (i in 0 until count) {
@@ -159,21 +210,7 @@ class TerminalSnapshot(
                 off += CELL_SIZE
             }
 
-            return TerminalSnapshot(
-                cols = cols,
-                rows = rows,
-                cursorCol = cursorCol,
-                cursorRow = cursorRow,
-                cursorVisible = cursorVisible,
-                altScreen = altScreen,
-                appCursorKeys = appCursorKeys,
-                bracketedPaste = bracketedPaste,
-                revision = revision,
-                codepoints = cps,
-                fgColors = fgs,
-                bgColors = bgs,
-                flags = fls
-            )
+            return target
         }
     }
 }
@@ -207,7 +244,8 @@ object TerAppNative {
         backend: String,
         vcpus: Int,
         memoryMb: Int,
-        diskMb: Int
+        diskMb: Int,
+        cloneBaseImage: Boolean
     ): String
 
     external fun nativeDeleteVm(vmId: String): String
@@ -216,7 +254,12 @@ object TerAppNative {
     external fun nativeRegisterDownloadedDisk(distroId: String, filePath: String): String
     external fun nativeSetVmNetworking(vmId: String, enabled: Boolean): String
     external fun nativeSetVmPortForwards(vmId: String, portForwards: String, lanExpose: Boolean): String
+    external fun nativeUpdateVmSettings(vmId: String, settingsJson: String): String
+    external fun nativeResizeVmDisk(vmId: String, newSizeMb: Int): String
     external fun nativeVisibleText(): String
+    external fun nativePollClipboardEvent(): String?
+    external fun nativeRespondClipboardRead(selection: String, text: String)
+    external fun nativeExtractText(startRow: Int, startCol: Int, endRow: Int, endCol: Int): String
     external fun nativeStartVm(vmId: String, backendOverride: String): String
     external fun nativeStopVm(): String
     external fun nativeActiveStateJson(): String
@@ -224,6 +267,9 @@ object TerAppNative {
     external fun nativeResizeTerminal(cols: Int, rows: Int)
     external fun nativeScrollViewport(deltaLines: Int)
     external fun nativePollSnapshot(lastRevision: Long): ByteArray?
+    external fun nativeWaitForUpdate(lastRevision: Long, timeoutMs: Int): Boolean
+    external fun nativeWakeWaiter()
+    external fun nativeSetSharedStorageDir(path: String)
     external fun nativeAvfPushOutput(bytes: ByteArray)
     external fun nativeAvfPollInput(): ByteArray?
 
@@ -301,6 +347,17 @@ object TerAppNative {
                         netEnabled = o.optBoolean("net_enabled", true),
                         portForwards = o.optString("port_forwards", "3000,5173,8000,8080"),
                         lanExpose = o.optBoolean("lan_expose", false),
+                        hostname = o.optString("hostname", "cinux"),
+                        guestIp = o.optString("guest_ip", "10.0.2.15"),
+                        gatewayIp = o.optString("gateway_ip", "10.0.2.2"),
+                        dnsServers = o.optString("dns_servers", "1.1.1.1,8.8.8.8"),
+                        macAddress = o.optString("mac_address", "02:00:00:00:00:01"),
+                        isolateHostLoopback = o.optBoolean("isolate_host_loopback", false),
+                        diskReadonly = o.optBoolean("disk_readonly", false),
+                        sharedFolderEnabled = o.optBoolean("shared_folder_enabled", true),
+                        autoBootstrap = o.optBoolean("auto_bootstrap", true),
+                        extraEnv = o.optString("extra_env", ""),
+                        startupCmd = o.optString("startup_cmd", ""),
                         status = o.optString("status", "stopped")
                     )
                 )
@@ -336,4 +393,15 @@ object TerAppNative {
     }.getOrElse {
         ActiveVmState("diag", "Recovery Shell", "diagnostic_shell", "stopped", it.message, 60, 24)
     }
+
+    fun parseClipboardEvent(json: String): ClipboardEventInfo? = runCatching {
+        val o = JSONObject(json)
+        val op = o.optString("op")
+        if (op != "write" && op != "read") return@runCatching null
+        ClipboardEventInfo(
+            op = op,
+            selection = o.optString("selection", "c"),
+            text = o.optString("text", "")
+        )
+    }.getOrNull()
 }

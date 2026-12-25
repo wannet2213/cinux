@@ -35,7 +35,7 @@ fn init_logger() {
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeInit(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeInit(
     mut env: JNIEnv,
     _cls: JClass,
     data_dir: JString,
@@ -69,7 +69,7 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeInit(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeProbeJson(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeProbeJson(
     mut env: JNIEnv,
     _cls: JClass,
 ) -> jstring {
@@ -81,7 +81,7 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeProbeJson
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeDistroCatalogJson(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeDistroCatalogJson(
     mut env: JNIEnv,
     _cls: JClass,
 ) -> jstring {
@@ -96,7 +96,7 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeDistroCat
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeListVmsJson(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeListVmsJson(
     mut env: JNIEnv,
     _cls: JClass,
 ) -> jstring {
@@ -110,7 +110,7 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeListVmsJs
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeCreateVm(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeCreateVm(
     mut env: JNIEnv,
     _cls: JClass,
     name: JString,
@@ -119,6 +119,7 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeCreateVm(
     vcpus: jint,
     memory_mb: jint,
     disk_mb: jint,
+    clone_base_image: jboolean,
 ) -> jstring {
     let name = jstr(&mut env, name);
     let distro_id = jstr(&mut env, distro_id);
@@ -129,8 +130,9 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeCreateVm(
             &distro_id,
             backend,
             vcpus.max(1) as u32,
-            memory_mb.max(128) as u64,
+            memory_mb.max(256) as u64,
             disk_mb.max(64) as u64,
+            clone_base_image != 0,
         ) {
             Ok(vm) => serde_json::json!({ "ok": true, "vm": vm }).to_string(),
             Err(e) => err_json(&e),
@@ -141,7 +143,7 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeCreateVm(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeDeleteVm(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeDeleteVm(
     mut env: JNIEnv,
     _cls: JClass,
     vm_id: JString,
@@ -158,7 +160,7 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeDeleteVm(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeAttachImage(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeAttachImage(
     mut env: JNIEnv,
     _cls: JClass,
     vm_id: JString,
@@ -179,7 +181,7 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeAttachIma
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeStartVm(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeStartVm(
     mut env: JNIEnv,
     _cls: JClass,
     vm_id: JString,
@@ -202,7 +204,7 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeStartVm(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeStopVm(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeStopVm(
     mut env: JNIEnv,
     _cls: JClass,
 ) -> jstring {
@@ -217,7 +219,7 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeStopVm(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeActiveStateJson(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeActiveStateJson(
     mut env: JNIEnv,
     _cls: JClass,
 ) -> jstring {
@@ -231,7 +233,7 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeActiveSta
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeWriteInput(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeWriteInput(
     env: JNIEnv,
     _cls: JClass,
     bytes: JByteArray,
@@ -242,7 +244,7 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeWriteInpu
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeResizeTerminal(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeResizeTerminal(
     _env: JNIEnv,
     _cls: JClass,
     cols: jint,
@@ -254,7 +256,7 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeResizeTer
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeScrollViewport(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeScrollViewport(
     _env: JNIEnv,
     _cls: JClass,
     delta_lines: jint,
@@ -265,7 +267,7 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeScrollVie
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativePollSnapshot(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativePollSnapshot(
     env: JNIEnv,
     _cls: JClass,
     last_revision: jlong,
@@ -282,7 +284,30 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativePollSnaps
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeAvfPushOutput(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeWaitForUpdate(
+    _env: JNIEnv,
+    _cls: JClass,
+    last_revision: jlong,
+    timeout_ms: jint,
+) -> jboolean {
+    let Some(rt) = RUNTIME.get() else {
+        return 0;
+    };
+    u8::from(rt.wait_for_update(last_revision as u64, timeout_ms.max(1) as u64))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeWakeWaiter(
+    _env: JNIEnv,
+    _cls: JClass,
+) {
+    if let Some(rt) = RUNTIME.get() {
+        rt.wake_waiter();
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeAvfPushOutput(
     env: JNIEnv,
     _cls: JClass,
     bytes: JByteArray,
@@ -293,7 +318,7 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeAvfPushOu
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeAvfPollInput(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeAvfPollInput(
     env: JNIEnv,
     _cls: JClass,
 ) -> jbyteArray {
@@ -309,7 +334,7 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeAvfPollIn
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeExtractAndAttachGzipDisk(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeExtractAndAttachGzipDisk(
     mut env: JNIEnv,
     _cls: JClass,
     vm_id: JString,
@@ -330,7 +355,7 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeExtractAn
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeVisibleText(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeVisibleText(
     mut env: JNIEnv,
     _cls: JClass,
 ) -> jstring {
@@ -342,7 +367,69 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeVisibleTe
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeSetVmNetworking(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativePollClipboardEvent(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let Some(rt) = RUNTIME.get() else {
+        return std::ptr::null_mut();
+    };
+    let Some(ev) = rt.poll_clipboard_event() else {
+        return std::ptr::null_mut();
+    };
+    let json = match ev {
+        terapp_core::ClipboardEvent::Write { selection, text } => serde_json::json!({
+            "op": "write",
+            "selection": selection,
+            "text": text,
+        }),
+        terapp_core::ClipboardEvent::ReadRequest { selection } => serde_json::json!({
+            "op": "read",
+            "selection": selection,
+            "text": "",
+        }),
+    }
+    .to_string();
+    to_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeRespondClipboardRead(
+    mut env: JNIEnv,
+    _cls: JClass,
+    selection: JString,
+    text: JString,
+) {
+    let sel = jstr(&mut env, selection);
+    let txt = jstr(&mut env, text);
+    if let Some(rt) = RUNTIME.get() {
+        rt.respond_clipboard_read(&sel, &txt);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeExtractText(
+    mut env: JNIEnv,
+    _cls: JClass,
+    start_row: jint,
+    start_col: jint,
+    end_row: jint,
+    end_col: jint,
+) -> jstring {
+    let out = match RUNTIME.get() {
+        Some(rt) => rt.extract_viewport_text(
+            start_row.max(0) as usize,
+            start_col.max(0) as usize,
+            end_row.max(0) as usize,
+            end_col.max(0) as usize,
+        ),
+        None => String::new(),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSetVmNetworking(
     mut env: JNIEnv,
     _cls: JClass,
     vm_id: JString,
@@ -360,7 +447,7 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeSetVmNetw
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeSetVmPortForwards(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSetVmPortForwards(
     mut env: JNIEnv,
     _cls: JClass,
     vm_id: JString,
@@ -380,7 +467,47 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeSetVmPort
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeRegisterDownloadedDisk(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeUpdateVmSettings(
+    mut env: JNIEnv,
+    _cls: JClass,
+    vm_id: JString,
+    settings_json: JString,
+) -> jstring {
+    let id = jstr(&mut env, vm_id);
+    let raw = jstr(&mut env, settings_json);
+    let out = match RUNTIME.get() {
+        Some(rt) => match serde_json::from_str::<terapp_core::VmSettingsUpdate>(&raw) {
+            Ok(update) => match rt.update_vm_settings(&id, update) {
+                Ok(vm) => serde_json::json!({ "ok": true, "vm": vm }).to_string(),
+                Err(e) => err_json(&e),
+            },
+            Err(e) => err_json(&format!("Format pengaturan tidak valid: {e}")),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeResizeVmDisk(
+    mut env: JNIEnv,
+    _cls: JClass,
+    vm_id: JString,
+    new_size_mb: jint,
+) -> jstring {
+    let id = jstr(&mut env, vm_id);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.resize_vm_disk(&id, new_size_mb.max(16) as u64) {
+            Ok(vm) => serde_json::json!({ "ok": true, "vm": vm }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeRegisterDownloadedDisk(
     mut env: JNIEnv,
     _cls: JClass,
     distro_id: JString,
@@ -396,4 +523,21 @@ pub extern "system" fn Java_com_terapp_linux_bridge_TerAppNative_nativeRegisterD
         None => err_json("runtime not initialized"),
     };
     to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSetSharedStorageDir(
+    mut env: JNIEnv,
+    _cls: JClass,
+    path: JString,
+) {
+    let raw = jstr(&mut env, path);
+    if let Some(rt) = RUNTIME.get() {
+        let dir = if raw.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(raw.trim()))
+        };
+        rt.set_shared_storage_dir(dir);
+    }
 }

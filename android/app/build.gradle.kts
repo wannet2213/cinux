@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace = "com.terapp.linux"
+    namespace = "com.cinux.linux"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.terapp.linux"
+        applicationId = "com.cinux.linux"
         minSdk = 29
         targetSdk = 36
         versionCode = 1
@@ -21,7 +21,9 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 108 108">
+  <defs>
+    <linearGradient id="swoosh-left" x1="0.72" y1="0.02" x2="0.08" y2="0.92">
+      <stop offset="0%" stop-color="#27D1E8" />
+      <stop offset="50%" stop-color="#26C9B6" />
+      <stop offset="84%" stop-color="#26C488" />
+      <stop offset="100%" stop-color="#26C261" />
+    </linearGradient>
+    <linearGradient id="chevron-grad" x1="0.5" y1="0.0" x2="0.5" y2="1.0">
+      <stop offset="0%" stop-color="#20CBDD" />
+      <stop offset="55%" stop-color="#24CABC" />
+      <stop offset="100%" stop-color="#21C589" />
+    </linearGradient>
+  </defs>
+
+  <rect x="3" y="3" width="102" height="102" rx="18" ry="18" fill="#0E1317" stroke="#2A454C" stroke-width="2.8" />
+
+  <path d="M 82.75,32.33 A 36.00,36.00 0 1,0 82.75,75.67 L 72.37,67.84 A 23.00,23.00 0 1,1 72.37,40.16 Z" fill="#26C261" />
+  <path d="M 66.86,34.93 A 24.51,24.51 0 0,0 39.22,71.62 A 23.00,23.00 0 0,1 66.86,34.93 Z" fill="url(#swoosh-left)" />
+  <path d="M 35.39,67.52 A 27.48,27.48 0 0,0 80.20,73.74 L 72.37,67.84 A 23.00,23.00 0 0,1 35.39,67.52 Z" fill="#25CFE9" />
+
+  <path d="M 43.1,43.0 L 53.3,53.2 L 43.1,63.4 L 40.7,61.0 L 48.5,53.2 L 40.7,45.4 Z" fill="url(#chevron-grad)" />
+  <path d="M 53.4,60.1 H 67.1 V 63.5 H 53.4 Z" fill="#25C160" />
+</svg>

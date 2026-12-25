@@ -27,7 +27,7 @@ TerApp adalah aplikasi terminal Android bergaya Termux yang menjalankan **kernel
 1. **UML ARM64 (`libuml_kernel.so` + `libuml_stub.so` + `libuml_umnet.so` + `libuml_passt.so`)** — **Aktif & langsung boot non-root** di Android menggunakan port `zalexdev/linux-um-arm64` (kernel **Linux 7.2.0-rc4 aarch64**, 16 KB guest pages, userspace networking via `umnet` + `passt` yang dapat di-toggle per VM).
 2. **AVF (`crosvm` Rust)** — Android 15/16+ (near-native ARM64). Membutuhkan izin `MANAGE_VIRTUAL_MACHINE` via ADB/Shizuku:
    ```bash
-   adb shell pm grant com.terapp.linux android.permission.MANAGE_VIRTUAL_MACHINE
+   adb shell pm grant com.cinux.linux android.permission.MANAGE_VIRTUAL_MACHINE
    ```
 3. **Rust KVM VMM (`/dev/kvm`)** — VMM murni Rust (`terapp-vmm`) lengkap dengan FDT/DTB compiler, PL011 UART, VirtIO-MMIO `blk`/`rng`/`net`. Membutuhkan akses `/dev/kvm` (biasanya root).
 4. **QEMU aarch64 TCG (`libqemu_aarch64.so`)** — Fallback universal non-root opsional.
@@ -50,7 +50,7 @@ cd android && ./gradlew testDebugUnitTest assembleDebug
 
 # 5. Install & boot langsung Alpine Linux 7.2 ARM64
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
-adb shell am start -n com.terapp.linux/.MainActivity --es autostart_vm alpine-uml-instant
+adb shell am start -n com.cinux.linux/.MainActivity --es autostart_vm alpine-uml-instant
 ```
 
 ## Debian 12 + Docker & Armbian ARM64

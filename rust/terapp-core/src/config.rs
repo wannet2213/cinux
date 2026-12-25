@@ -31,7 +31,7 @@ impl BackendKind {
             BackendKind::KvmRustVmm => "Rust KVM VMM",
             BackendKind::UmlArm64 => "UML ARM64",
             BackendKind::QemuAarch64 => "QEMU aarch64 TCG",
-            BackendKind::DiagnosticShell => "TerApp Recovery Shell",
+            BackendKind::DiagnosticShell => "Cinux Recovery Shell",
         }
     }
 
@@ -171,13 +171,159 @@ pub fn builtin_distro_catalog() -> Vec<DistroCatalogEntry> {
 }
 
 pub const DEFAULT_PORT_FORWARDS: &str = "3000,5173,8000,8080";
+pub const DEFAULT_HOSTNAME: &str = "cinux";
+pub const DEFAULT_GUEST_IP: &str = "10.0.2.15";
+pub const DEFAULT_GATEWAY_IP: &str = "10.0.2.2";
+pub const DEFAULT_DNS_SERVERS: &str = "1.1.1.1,8.8.8.8";
+pub const DEFAULT_MAC_ADDRESS: &str = "02:00:00:00:00:01";
 
 pub fn default_port_forwards() -> String {
     DEFAULT_PORT_FORWARDS.to_string()
 }
 
+pub fn default_hostname() -> String {
+    DEFAULT_HOSTNAME.to_string()
+}
+
+pub fn default_guest_ip() -> String {
+    DEFAULT_GUEST_IP.to_string()
+}
+
+pub fn default_gateway_ip() -> String {
+    DEFAULT_GATEWAY_IP.to_string()
+}
+
+pub fn default_dns_servers() -> String {
+    DEFAULT_DNS_SERVERS.to_string()
+}
+
+pub fn default_mac_address() -> String {
+    DEFAULT_MAC_ADDRESS.to_string()
+}
+
 fn default_true() -> bool {
     true
+}
+
+pub fn validate_hostname(raw: &str) -> Result<String, String> {
+    let h = raw.trim();
+    if h.is_empty() || h.len() > 63 {
+        return Err("Hostname harus 1–63 karakter.".into());
+    }
+    if h.starts_with('-') || h.ends_with('-') {
+        return Err("Hostname tidak boleh diawali atau diakhiri tanda '-'.".into());
+    }
+    if !h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err("Hostname hanya boleh berisi huruf ASCII, angka, atau '-'.".into());
+    }
+    Ok(h.to_string())
+}
+
+pub fn validate_ipv4(raw: &str, label: &str) -> Result<String, String> {
+    let s = raw.trim();
+    let ip: std::net::Ipv4Addr = s
+        .parse()
+        .map_err(|_| format!("{label} tidak valid: '{s}' (gunakan format IPv4, mis. 10.0.2.15)."))?;
+    if ip.is_unspecified() {
+        return Err(format!("{label} tidak boleh 0.0.0.0."));
+    }
+    Ok(ip.to_string())
+}
+
+pub fn normalize_dns_servers(raw: &str) -> Result<String, String> {
+    let mut out = Vec::new();
+    for piece in raw.split(',') {
+        let token = piece.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let ip = validate_ipv4(token, "DNS Server")?;
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    if out.is_empty() {
+        Ok(default_dns_servers())
+    } else {
+        Ok(out.join(","))
+    }
+}
+
+pub fn validate_mac_address(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 6 {
+        return Err("MAC address harus 6 oktet dipisah ':' (mis. 02:00:00:00:00:01).".into());
+    }
+    let mut bytes = [0u8; 6];
+    for (i, part) in parts.iter().enumerate() {
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("Oktet MAC tidak valid: '{part}'."));
+        }
+        bytes[i] = u8::from_str_radix(part, 16)
+            .map_err(|_| format!("Oktet MAC tidak valid: '{part}'."))?;
+    }
+    if bytes == [0; 6] {
+        return Err("MAC address tidak boleh semua nol.".into());
+    }
+    if (bytes[0] & 1) != 0 {
+        return Err("MAC address tidak boleh multicast/broadcast (digit hex ke-2 harus genap).".into());
+    }
+    Ok(format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
+    ))
+}
+
+pub fn normalize_extra_env(raw: &str) -> Result<String, String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            return Err(format!(
+                "Extra Env harus berformat KEY=VALUE (baris tidak valid: '{trimmed}')."
+            ));
+        };
+        let key = k.trim();
+        let mut chars = key.bytes();
+        let valid_first = chars
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+        let valid_rest = chars.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !valid_first || !valid_rest {
+            return Err(format!("Nama variabel env tidak valid: '{key}'."));
+        }
+        out.push(format!("{key}={v}"));
+    }
+    Ok(out.join("\n"))
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VmSettingsUpdate {
+    pub name: Option<String>,
+    pub hostname: Option<String>,
+    pub backend: Option<String>,
+    pub vcpus: Option<u32>,
+    pub memory_mb: Option<u64>,
+    pub cmdline: Option<String>,
+    pub net_enabled: Option<bool>,
+    pub guest_ip: Option<String>,
+    pub gateway_ip: Option<String>,
+    pub dns_servers: Option<String>,
+    pub mac_address: Option<String>,
+    pub isolate_host_loopback: Option<bool>,
+    pub port_forwards: Option<String>,
+    pub lan_expose: Option<bool>,
+    pub disk_readonly: Option<bool>,
+    pub shared_folder_enabled: Option<bool>,
+    pub auto_bootstrap: Option<bool>,
+    pub extra_env: Option<String>,
+    pub startup_cmd: Option<String>,
+    pub clear_kernel: Option<bool>,
+    pub clear_initrd: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -326,6 +472,28 @@ pub struct VmProfile {
     pub port_forwards: String,
     #[serde(default)]
     pub lan_expose: bool,
+    #[serde(default = "default_hostname")]
+    pub hostname: String,
+    #[serde(default = "default_guest_ip")]
+    pub guest_ip: String,
+    #[serde(default = "default_gateway_ip")]
+    pub gateway_ip: String,
+    #[serde(default = "default_dns_servers")]
+    pub dns_servers: String,
+    #[serde(default = "default_mac_address")]
+    pub mac_address: String,
+    #[serde(default)]
+    pub isolate_host_loopback: bool,
+    #[serde(default)]
+    pub disk_readonly: bool,
+    #[serde(default = "default_true")]
+    pub shared_folder_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_bootstrap: bool,
+    #[serde(default)]
+    pub extra_env: String,
+    #[serde(default)]
+    pub startup_cmd: String,
     pub created_at_epoch: u64,
     pub status: String,
 }

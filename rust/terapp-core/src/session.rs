@@ -5,17 +5,19 @@ use crate::backend::qemu::QemuBackend;
 use crate::backend::uml::UmlBackend;
 use crate::backend::{VmBackend, VmState};
 use crate::config::{
-    builtin_distro_catalog, default_port_forwards, normalize_port_forwards, BackendKind,
-    DistroCatalogEntry, VmProfile,
+    builtin_distro_catalog, default_dns_servers, default_gateway_ip, default_guest_ip,
+    default_hostname, default_mac_address, default_port_forwards, normalize_dns_servers,
+    normalize_extra_env, normalize_port_forwards, validate_hostname, validate_ipv4,
+    validate_mac_address, BackendKind, DistroCatalogEntry, VmProfile, VmSettingsUpdate,
 };
-use crate::disk::{create_sparse_disk, extract_gzip_disk, inspect_disk};
+use crate::disk::{create_sparse_disk, extract_gzip_disk, inspect_disk, resize_disk};
 use crate::probe::{probe_device, DeviceProbe, ProbeInput};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
-use terapp_term::TerminalEmulator;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use terapp_term::{ClipboardEvent, TerminalEmulator};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartVmResponse {
@@ -36,14 +38,29 @@ pub struct ActiveStateSnapshot {
     pub terminal_rows: usize,
 }
 
+enum InputCmd {
+    UserBytes(Vec<u8>),
+    RawBytes(Vec<u8>),
+}
+
+fn notify_term_signal(signal: &(Mutex<u64>, Condvar)) {
+    if let Ok(mut seq) = signal.0.lock() {
+        *seq = seq.wrapping_add(1);
+        signal.1.notify_all();
+    }
+}
+
 pub struct TerAppRuntime {
     data_dir: PathBuf,
     native_lib_dir: String,
     probe: DeviceProbe,
     vms: Arc<Mutex<Vec<VmProfile>>>,
     term: Arc<Mutex<TerminalEmulator>>,
+    term_signal: Arc<(Mutex<u64>, Condvar)>,
+    tx_input: mpsc::Sender<InputCmd>,
     backend: Arc<Mutex<Option<Box<dyn VmBackend>>>>,
     active_vm: Arc<Mutex<Option<(String, String, BackendKind)>>>,
+    shared_storage_dir: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl TerAppRuntime {
@@ -86,14 +103,55 @@ impl TerAppRuntime {
             let _ = VmProfile::save_all(&data_dir, &loaded);
         }
 
+        let term = Arc::new(Mutex::new(TerminalEmulator::new(60, 24)));
+        let term_signal = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let backend: Arc<Mutex<Option<Box<dyn VmBackend>>>> = Arc::new(Mutex::new(None));
+        let (tx_input, rx_input) = mpsc::channel::<InputCmd>();
+
+        {
+            let term_w = Arc::clone(&term);
+            let signal_w = Arc::clone(&term_signal);
+            let backend_w = Arc::clone(&backend);
+            let _ = std::thread::Builder::new()
+                .name("terapp-input-writer".into())
+                .spawn(move || {
+                    while let Ok(cmd) = rx_input.recv() {
+                        match cmd {
+                            InputCmd::UserBytes(bytes) => {
+                                let scrolled =
+                                    term_w.lock().map(|mut t| t.reset_scroll()).unwrap_or(false);
+                                if scrolled {
+                                    notify_term_signal(&signal_w);
+                                }
+                                if let Ok(mut guard) = backend_w.lock() {
+                                    if let Some(b) = guard.as_mut() {
+                                        let _ = b.write_input(&bytes);
+                                    }
+                                }
+                            }
+                            InputCmd::RawBytes(bytes) => {
+                                if let Ok(mut guard) = backend_w.lock() {
+                                    if let Some(b) = guard.as_mut() {
+                                        let _ = b.write_input(&bytes);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+        }
+
         let runtime = Self {
             data_dir,
             native_lib_dir: input.native_lib_dir,
             probe,
             vms: Arc::new(Mutex::new(loaded)),
-            term: Arc::new(Mutex::new(TerminalEmulator::new(60, 24))),
-            backend: Arc::new(Mutex::new(None)),
+            term,
+            term_signal,
+            tx_input,
+            backend,
             active_vm: Arc::new(Mutex::new(None)),
+            shared_storage_dir: Arc::new(Mutex::new(None)),
         };
 
         // Start recovery shell immediately so user lands in a live Rust terminal
@@ -103,6 +161,12 @@ impl TerAppRuntime {
 
     pub fn probe(&self) -> &DeviceProbe {
         &self.probe
+    }
+
+    pub fn set_shared_storage_dir(&self, dir: Option<PathBuf>) {
+        if let Ok(mut guard) = self.shared_storage_dir.lock() {
+            *guard = dir.filter(|p| !p.as_os_str().is_empty());
+        }
     }
 
     pub fn distro_catalog(&self) -> Vec<DistroCatalogEntry> {
@@ -164,20 +228,54 @@ impl TerAppRuntime {
         vcpus: u32,
         memory_mb: u64,
         disk_mb: u64,
+        clone_base_image: bool,
     ) -> Result<VmProfile, String> {
-        let catalog = builtin_distro_catalog();
-        let entry = catalog.iter().find(|e| e.id == distro_id).unwrap_or(&catalog[0]);
+        let catalog = self.distro_catalog();
+        let entry = catalog
+            .iter()
+            .find(|e| e.id == distro_id)
+            .unwrap_or(&catalog[0]);
         let id = format!(
             "vm-{}-{}",
             now_epoch(),
             self.vms.lock().unwrap().len() + 1
         );
-        let disk_path = self
-            .data_dir
-            .join("disks")
-            .join(format!("{id}.raw"));
         let alloc_mb = disk_mb.max(64);
-        create_sparse_disk(&disk_path, alloc_mb).map_err(|e| e.to_string())?;
+        let alpine_initrd = self.data_dir.join("initramfs").join("initramfs-alpine.cpio");
+
+        let (disk_path, disk_size_mb, initrd_path) =
+            if entry.id == "alpine-uml-instant" && alpine_initrd.exists() {
+                (
+                    String::new(),
+                    0u64,
+                    Some(alpine_initrd.to_string_lossy().into_owned()),
+                )
+            } else {
+                let dst = self.data_dir.join("disks").join(format!("{id}.raw"));
+                if let Some(parent) = dst.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let cloned_src = if clone_base_image {
+                    entry.local_path.as_deref().filter(|p| {
+                        !p.is_empty() && !p.ends_with(".gz") && Path::new(p).is_file()
+                    })
+                } else {
+                    None
+                };
+                if let Some(src) = cloned_src {
+                    std::fs::copy(src, &dst)
+                        .map_err(|e| format!("gagal menyalin image dasar: {e}"))?;
+                    let mut info = inspect_disk(&dst);
+                    if alloc_mb > info.size_mb {
+                        info = resize_disk(&dst, alloc_mb)
+                            .map_err(|e| format!("gagal memperbesar disk hasil salinan: {e}"))?;
+                    }
+                    (dst.to_string_lossy().into_owned(), info.size_mb, None)
+                } else {
+                    create_sparse_disk(&dst, alloc_mb).map_err(|e| e.to_string())?;
+                    (dst.to_string_lossy().into_owned(), alloc_mb, None)
+                }
+            };
 
         let profile = VmProfile {
             id,
@@ -189,15 +287,26 @@ impl TerAppRuntime {
             distro_id: entry.id.clone(),
             backend,
             vcpus: vcpus.clamp(1, 8),
-            memory_mb: memory_mb.clamp(128, 8192),
-            disk_size_mb: alloc_mb,
-            disk_path: disk_path.to_string_lossy().into_owned(),
+            memory_mb: memory_mb.clamp(256, 8192),
+            disk_size_mb,
+            disk_path,
             kernel_path: None,
-            initrd_path: None,
+            initrd_path,
             cmdline: entry.default_cmdline.clone(),
-            net_enabled: true,
+            net_enabled: entry.id != "alpine-uml-instant",
             port_forwards: default_port_forwards(),
             lan_expose: false,
+            hostname: default_hostname(),
+            guest_ip: default_guest_ip(),
+            gateway_ip: default_gateway_ip(),
+            dns_servers: default_dns_servers(),
+            mac_address: default_mac_address(),
+            isolate_host_loopback: false,
+            disk_readonly: false,
+            shared_folder_enabled: true,
+            auto_bootstrap: true,
+            extra_env: String::new(),
+            startup_cmd: String::new(),
             created_at_epoch: now_epoch(),
             status: "stopped".into(),
         };
@@ -306,6 +415,145 @@ impl TerAppRuntime {
         Ok(cloned)
     }
 
+    pub fn update_vm_settings(
+        &self,
+        vm_id: &str,
+        update: VmSettingsUpdate,
+    ) -> Result<VmProfile, String> {
+        let mut guard = self.vms.lock().unwrap();
+        let Some(vm) = guard.iter_mut().find(|v| v.id == vm_id) else {
+            return Err(format!("VM '{vm_id}' tidak ditemukan"));
+        };
+
+        let next_guest_ip = match &update.guest_ip {
+            Some(v) => validate_ipv4(v, "Guest IP")?,
+            None => vm.guest_ip.clone(),
+        };
+        let next_gw_ip = match &update.gateway_ip {
+            Some(v) => validate_ipv4(v, "Gateway IP")?,
+            None => vm.gateway_ip.clone(),
+        };
+        if next_guest_ip == next_gw_ip {
+            return Err("Guest IP dan Gateway IP tidak boleh sama.".into());
+        }
+
+        if let Some(name) = update.name {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err("Nama VM tidak boleh kosong.".into());
+            }
+            vm.name = trimmed.to_string();
+        }
+        if let Some(hostname) = update.hostname {
+            vm.hostname = validate_hostname(&hostname)?;
+        }
+        if let Some(backend) = update.backend {
+            vm.backend = BackendKind::from_str_lossy(&backend);
+        }
+        if let Some(vcpus) = update.vcpus {
+            vm.vcpus = vcpus.clamp(1, 8);
+        }
+        if let Some(memory_mb) = update.memory_mb {
+            vm.memory_mb = memory_mb.clamp(256, 8192);
+        }
+        if let Some(cmdline) = update.cmdline {
+            vm.cmdline = cmdline.trim().to_string();
+        }
+        if let Some(net_enabled) = update.net_enabled {
+            vm.net_enabled = net_enabled;
+        }
+        vm.guest_ip = next_guest_ip;
+        vm.gateway_ip = next_gw_ip;
+        if let Some(dns) = update.dns_servers {
+            vm.dns_servers = normalize_dns_servers(&dns)?;
+        }
+        if let Some(mac) = update.mac_address {
+            vm.mac_address = validate_mac_address(&mac)?;
+        }
+        if let Some(iso) = update.isolate_host_loopback {
+            vm.isolate_host_loopback = iso;
+        }
+        if let Some(fwd) = update.port_forwards {
+            vm.port_forwards = normalize_port_forwards(&fwd)?;
+        }
+        if let Some(lan) = update.lan_expose {
+            vm.lan_expose = lan;
+        }
+        if let Some(ro) = update.disk_readonly {
+            vm.disk_readonly = ro;
+        }
+        if let Some(shared) = update.shared_folder_enabled {
+            vm.shared_folder_enabled = shared;
+            if shared {
+                if let Some(dir) = self.shared_storage_dir.lock().ok().and_then(|g| g.clone()) {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+            }
+        }
+        if let Some(auto_boot) = update.auto_bootstrap {
+            vm.auto_bootstrap = auto_boot;
+        }
+        if let Some(extra_env) = update.extra_env {
+            vm.extra_env = normalize_extra_env(&extra_env)?;
+        }
+        if let Some(startup_cmd) = update.startup_cmd {
+            vm.startup_cmd = startup_cmd.trim().to_string();
+        }
+        if update.clear_kernel == Some(true) {
+            vm.kernel_path = None;
+        }
+        if update.clear_initrd == Some(true) {
+            vm.initrd_path = None;
+        }
+
+        let cloned = vm.clone();
+        VmProfile::save_all(&self.data_dir, &guard).map_err(|e| e.to_string())?;
+        Ok(cloned)
+    }
+
+    pub fn resize_vm_disk(&self, vm_id: &str, new_size_mb: u64) -> Result<VmProfile, String> {
+        let is_running = {
+            let active_match = self
+                .active_vm
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(id, _, _)| id == vm_id);
+            let backend_running = self
+                .backend
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|b| b.state() == VmState::Running);
+            active_match && backend_running
+        };
+        if is_running {
+            return Err("Hentikan VM terlebih dahulu sebelum mengubah ukuran disk.".into());
+        }
+
+        let mut guard = self.vms.lock().unwrap();
+        let Some(vm) = guard.iter_mut().find(|v| v.id == vm_id) else {
+            return Err(format!("VM '{vm_id}' tidak ditemukan"));
+        };
+        if vm.disk_path.trim().is_empty() || !Path::new(&vm.disk_path).exists() {
+            return Err("VM ini tidak memiliki file disk lokal (mode initramfs RAM).".into());
+        }
+        let info = inspect_disk(Path::new(&vm.disk_path));
+        let target_mb = new_size_mb.min(65536);
+        if target_mb <= info.size_mb {
+            return Err(format!(
+                "Ukuran disk baru harus lebih besar dari ukuran saat ini ({} MiB).",
+                info.size_mb
+            ));
+        }
+        let resized = resize_disk(Path::new(&vm.disk_path), target_mb)
+            .map_err(|e| format!("gagal memperbesar disk: {e}"))?;
+        vm.disk_size_mb = resized.size_mb;
+        let cloned = vm.clone();
+        VmProfile::save_all(&self.data_dir, &guard).map_err(|e| e.to_string())?;
+        Ok(cloned)
+    }
+
     pub fn extract_and_attach_gzip_disk(
         &self,
         vm_id: &str,
@@ -396,6 +644,17 @@ impl TerAppRuntime {
             net_enabled: true,
             port_forwards: default_port_forwards(),
             lan_expose: false,
+            hostname: default_hostname(),
+            guest_ip: default_guest_ip(),
+            gateway_ip: default_gateway_ip(),
+            dns_servers: default_dns_servers(),
+            mac_address: default_mac_address(),
+            isolate_host_loopback: false,
+            disk_readonly: false,
+            shared_folder_enabled: true,
+            auto_bootstrap: true,
+            extra_env: String::new(),
+            startup_cmd: String::new(),
             created_at_epoch: now_epoch(),
             status: "stopped".into(),
         };
@@ -415,10 +674,14 @@ impl TerAppRuntime {
         match kind {
             BackendKind::Avf => Box::new(AvfBackend::new()),
             BackendKind::KvmRustVmm => Box::new(KvmBackend::new()),
-            BackendKind::UmlArm64 => Box::new(UmlBackend::new(
-                self.native_lib_dir.clone(),
-                self.data_dir.to_string_lossy().into_owned(),
-            )),
+            BackendKind::UmlArm64 => {
+                let shared_dir = self.shared_storage_dir.lock().ok().and_then(|g| g.clone());
+                Box::new(UmlBackend::new(
+                    self.native_lib_dir.clone(),
+                    self.data_dir.to_string_lossy().into_owned(),
+                    shared_dir,
+                ))
+            }
             BackendKind::QemuAarch64 => Box::new(QemuBackend::new(self.native_lib_dir.clone())),
             BackendKind::Auto | BackendKind::DiagnosticShell => {
                 let data_dir = self.data_dir.clone();
@@ -442,6 +705,17 @@ impl TerAppRuntime {
                         net_enabled: true,
                         port_forwards: default_port_forwards(),
                         lan_expose: false,
+                        hostname: default_hostname(),
+                        guest_ip: default_guest_ip(),
+                        gateway_ip: default_gateway_ip(),
+                        dns_servers: default_dns_servers(),
+                        mac_address: default_mac_address(),
+                        isolate_host_loopback: false,
+                        disk_readonly: false,
+                        shared_folder_enabled: true,
+                        auto_bootstrap: true,
+                        extra_env: String::new(),
+                        startup_cmd: String::new(),
                         created_at_epoch: now_epoch(),
                         status: "stopped".into(),
                     };
@@ -460,14 +734,92 @@ impl TerAppRuntime {
     }
 
     fn spawn_output_pump(&self, rx_out: mpsc::Receiver<Vec<u8>>) {
+        const MAX_COALESCE_BYTES: usize = 128 * 1024;
+        const MAX_SYNC_HOLD: Duration = Duration::from_millis(50);
         let term = Arc::clone(&self.term);
+        let signal = Arc::clone(&self.term_signal);
+        let tx_input = self.tx_input.clone();
         let _ = std::thread::Builder::new()
             .name("terapp-term-pump".into())
             .spawn(move || {
-                while let Ok(chunk) = rx_out.recv() {
-                    if let Ok(mut t) = term.lock() {
-                        t.feed(&chunk);
+                let mut sync_deadline: Option<std::time::Instant> = None;
+                let mut pending_notify = false;
+                loop {
+                    let first = if let Some(dl) = sync_deadline {
+                        let remain = dl.saturating_duration_since(std::time::Instant::now());
+                        if remain.is_zero() {
+                            sync_deadline = None;
+                            if pending_notify {
+                                pending_notify = false;
+                                notify_term_signal(&signal);
+                            }
+                            match rx_out.recv() {
+                                Ok(b) => b,
+                                Err(_) => break,
+                            }
+                        } else {
+                            match rx_out.recv_timeout(remain) {
+                                Ok(b) => b,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    sync_deadline = None;
+                                    if pending_notify {
+                                        pending_notify = false;
+                                        notify_term_signal(&signal);
+                                    }
+                                    continue;
+                                }
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    } else {
+                        match rx_out.recv() {
+                            Ok(b) => b,
+                            Err(_) => break,
+                        }
+                    };
+
+                    let (changed, sync_hold, replies) = if let Ok(mut t) = term.lock() {
+                        let rev_before = t.revision();
+                        let mut fed_bytes = first.len();
+                        t.feed(&first);
+                        while fed_bytes < MAX_COALESCE_BYTES {
+                            match rx_out.try_recv() {
+                                Ok(more) => {
+                                    fed_bytes += more.len();
+                                    t.feed(&more);
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let ch = t.revision() != rev_before || t.has_clipboard_event();
+                        (ch, t.is_sync_output(), t.take_replies())
+                    } else {
+                        (false, false, Vec::new())
+                    };
+
+                    for r in replies {
+                        let _ = tx_input.send(InputCmd::RawBytes(r));
                     }
+
+                    if changed {
+                        if sync_hold {
+                            pending_notify = true;
+                            if sync_deadline.is_none() {
+                                sync_deadline = Some(std::time::Instant::now() + MAX_SYNC_HOLD);
+                            }
+                        } else {
+                            sync_deadline = None;
+                            pending_notify = false;
+                            notify_term_signal(&signal);
+                        }
+                    } else if !sync_hold && pending_notify {
+                        sync_deadline = None;
+                        pending_notify = false;
+                        notify_term_signal(&signal);
+                    }
+                }
+                if pending_notify {
+                    notify_term_signal(&signal);
                 }
             });
     }
@@ -493,6 +845,17 @@ impl TerAppRuntime {
             net_enabled: false,
             port_forwards: String::new(),
             lan_expose: false,
+            hostname: default_hostname(),
+            guest_ip: default_guest_ip(),
+            gateway_ip: default_gateway_ip(),
+            dns_servers: default_dns_servers(),
+            mac_address: default_mac_address(),
+            isolate_host_loopback: false,
+            disk_readonly: false,
+            shared_folder_enabled: false,
+            auto_bootstrap: false,
+            extra_env: String::new(),
+            startup_cmd: String::new(),
             created_at_epoch: now_epoch(),
             status: "running".into(),
         };
@@ -559,11 +922,12 @@ impl TerAppRuntime {
                 let mut diag = self.start_diagnostic_shell();
                 if let Ok(mut t) = self.term.lock() {
                     t.feed_str(&format!(
-                        "\r\n\x1b[1;33m[Fallback]\x1b[0m Backend {} gagal: {}\r\n\x1b[1;32mterapp\x1b[0m:\x1b[1;34m~$\x1b[0m ",
+                        "\r\n\x1b[1;33m[Fallback]\x1b[0m Backend {} gagal: {}\r\n\x1b[1;32mcinux\x1b[0m:\x1b[1;34m~$\x1b[0m ",
                         chosen.display_name(),
                         err_msg
                     ));
                 }
+                notify_term_signal(&self.term_signal);
                 diag.ok = false;
                 diag.message = err_msg;
                 diag
@@ -602,19 +966,17 @@ impl TerAppRuntime {
     }
 
     pub fn write_input(&self, bytes: &[u8]) {
-        if let Ok(mut t) = self.term.lock() {
-            t.reset_scroll();
-        }
-        if let Ok(mut guard) = self.backend.lock() {
-            if let Some(b) = guard.as_mut() {
-                let _ = b.write_input(bytes);
-            }
-        }
+        let _ = self.tx_input.send(InputCmd::UserBytes(bytes.to_vec()));
     }
 
     pub fn resize_terminal(&self, cols: usize, rows: usize) {
-        if let Ok(mut t) = self.term.lock() {
-            t.resize(cols, rows);
+        let changed = self
+            .term
+            .lock()
+            .map(|mut t| t.resize(cols, rows))
+            .unwrap_or(false);
+        if changed {
+            notify_term_signal(&self.term_signal);
         }
         if let Ok(mut guard) = self.backend.lock() {
             if let Some(b) = guard.as_mut() {
@@ -624,8 +986,13 @@ impl TerAppRuntime {
     }
 
     pub fn scroll_viewport(&self, delta_lines: isize) {
-        if let Ok(mut t) = self.term.lock() {
-            t.scroll_viewport(delta_lines);
+        let changed = self
+            .term
+            .lock()
+            .map(|mut t| t.scroll_viewport(delta_lines))
+            .unwrap_or(false);
+        if changed {
+            notify_term_signal(&self.term_signal);
         }
     }
 
@@ -635,6 +1002,34 @@ impl TerAppRuntime {
             return None;
         }
         Some(t.snapshot_bytes())
+    }
+
+    pub fn wait_for_update(&self, last_revision: u64, timeout_ms: u64) -> bool {
+        if let Ok(t) = self.term.lock() {
+            if t.revision() != last_revision || t.has_clipboard_event() {
+                return true;
+            }
+        }
+        let (lock, cvar) = &*self.term_signal;
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        let seq = *guard;
+        // Re-check term under signal lock (strict order: term_signal -> term) to prevent lost wakeups.
+        if let Ok(t) = self.term.lock() {
+            if t.revision() != last_revision || t.has_clipboard_event() {
+                return true;
+            }
+        }
+        let timeout = Duration::from_millis(timeout_ms.clamp(1, 5000));
+        match cvar.wait_timeout_while(guard, timeout, |cur| *cur == seq) {
+            Ok((guard, _)) => *guard != seq,
+            Err(_) => false,
+        }
+    }
+
+    pub fn wake_waiter(&self) {
+        notify_term_signal(&self.term_signal);
     }
 
     pub fn avf_push_output(&self, bytes: &[u8]) {
@@ -653,6 +1048,28 @@ impl TerAppRuntime {
         } else {
             Some(data)
         }
+    }
+
+    pub fn poll_clipboard_event(&self) -> Option<ClipboardEvent> {
+        self.term.lock().ok()?.take_clipboard_event()
+    }
+
+    pub fn respond_clipboard_read(&self, selection: &str, text: &str) {
+        let bytes = TerminalEmulator::encode_osc52_response(selection, text);
+        let _ = self.tx_input.send(InputCmd::RawBytes(bytes));
+    }
+
+    pub fn extract_viewport_text(
+        &self,
+        start_row: usize,
+        start_col: usize,
+        end_row: usize,
+        end_col: usize,
+    ) -> String {
+        self.term
+            .lock()
+            .map(|t| t.extract_viewport_text(start_row, start_col, end_row, end_col))
+            .unwrap_or_default()
     }
 
     pub fn visible_text(&self) -> String {
@@ -676,6 +1093,17 @@ fn make_alpine_instant_profile(initrd_path: &str) -> VmProfile {
         net_enabled: false,
         port_forwards: default_port_forwards(),
         lan_expose: false,
+        hostname: default_hostname(),
+        guest_ip: default_guest_ip(),
+        gateway_ip: default_gateway_ip(),
+        dns_servers: default_dns_servers(),
+        mac_address: default_mac_address(),
+        isolate_host_loopback: false,
+        disk_readonly: false,
+        shared_folder_enabled: true,
+        auto_bootstrap: true,
+        extra_env: String::new(),
+        startup_cmd: String::new(),
         created_at_epoch: now_epoch(),
         status: "stopped".into(),
     }
@@ -701,6 +1129,17 @@ fn make_default_armbian_profile(data_dir: &Path) -> VmProfile {
         net_enabled: true,
         port_forwards: default_port_forwards(),
         lan_expose: false,
+        hostname: default_hostname(),
+        guest_ip: default_guest_ip(),
+        gateway_ip: default_gateway_ip(),
+        dns_servers: default_dns_servers(),
+        mac_address: default_mac_address(),
+        isolate_host_loopback: false,
+        disk_readonly: false,
+        shared_folder_enabled: true,
+        auto_bootstrap: true,
+        extra_env: String::new(),
+        startup_cmd: String::new(),
         created_at_epoch: now_epoch(),
         status: "stopped".into(),
     }
@@ -775,6 +1214,17 @@ fn sync_downloaded_images(data_dir: &Path, probe: &DeviceProbe, vms: &mut Vec<Vm
             net_enabled: true,
             port_forwards: default_port_forwards(),
             lan_expose: false,
+            hostname: default_hostname(),
+            guest_ip: default_guest_ip(),
+            gateway_ip: default_gateway_ip(),
+            dns_servers: default_dns_servers(),
+            mac_address: default_mac_address(),
+            isolate_host_loopback: false,
+            disk_readonly: false,
+            shared_folder_enabled: true,
+            auto_bootstrap: true,
+            extra_env: String::new(),
+            startup_cmd: String::new(),
             created_at_epoch: now_epoch(),
             status: "stopped".into(),
         });

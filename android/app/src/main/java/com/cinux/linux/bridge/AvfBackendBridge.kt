@@ -1,4 +1,4 @@
-package com.terapp.linux.bridge
+package com.cinux.linux.bridge
 
 import android.content.Context
 import android.content.pm.PackageManager

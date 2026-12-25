@@ -46,7 +46,7 @@ impl LocalDiagBackend {
     }
 
     fn prompt(&self) {
-        self.emit("\x1b[1;32mterapp\x1b[0m:\x1b[1;34m~$\x1b[0m ");
+        self.emit("\x1b[1;32mcinux\x1b[0m:\x1b[1;34m~$\x1b[0m ");
     }
 
     fn run_command(&mut self, raw: &str) -> String {
@@ -60,7 +60,7 @@ impl LocalDiagBackend {
 
         match cmd {
             "help" => [
-                "\x1b[1;36mPerintah terapp-sh:\x1b[0m",
+                "\x1b[1;36mPerintah cinux-sh:\x1b[0m",
                 "  help              Tampilkan daftar perintah ini",
                 "  probe             Ringkasan deteksi backend (AVF / KVM / UML / QEMU)",
                 "  sysinfo           Info CPU, RAM, kernel host, dan ABI",
@@ -70,6 +70,7 @@ impl LocalDiagBackend {
                 "  disk <vm_id>      Inspeksi format dan ukuran disk VM",
                 "  dtb-check         Validasi compiler FDT/DTB ARM64 virt bawaan Rust",
                 "  adb-avf           Tampilkan perintah ADB untuk mengaktifkan izin AVF",
+                "  clip set <teks>   Salin teks ke clipboard Android (via OSC 52)",
                 "  clear             Bersihkan layar terminal",
                 "",
             ]
@@ -188,18 +189,36 @@ impl LocalDiagBackend {
                 "\x1b[1;33mJalankan perintah berikut dari komputer via ADB:\x1b[0m\r\n  {}\r\n",
                 ADB_AVF_GRANT_CMD
             ),
+            "clip" => {
+                if let Some(payload) = arg.strip_prefix("set ").map(str::trim).filter(|s| !s.is_empty()) {
+                    let osc = terapp_term::TerminalEmulator::encode_osc52_response("c", payload);
+                    format!(
+                        "{}\x1b[1;32mOK\x1b[0m Disalin ke clipboard Android.\r\n",
+                        String::from_utf8_lossy(&osc)
+                    )
+                } else {
+                    [
+                        "\x1b[1;36m[Clipboard Cinux]\x1b[0m",
+                        "  Di cinux-sh  : clip set <teks>",
+                        "  Di Linux VM  : pbcopy / pbpaste / cinux-clip / termux-clipboard-set|get",
+                        "  Di layar UI  : tombol Clipboard di header terminal atau tekan lama teks.",
+                        "",
+                    ]
+                    .join("\r\n")
+                }
+            }
             "clear" => {
                 self.emit("\x1b[2J\x1b[H");
                 String::new()
             }
             other => format!(
-                "terapp-sh: perintah tidak dikenal: '\x1b[1;31m{other}\x1b[0m' (ketik \x1b[1mhelp\x1b[0m)\r\n"
+                "cinux-sh: perintah tidak dikenal: '\x1b[1;31m{other}\x1b[0m' (ketik \x1b[1mhelp\x1b[0m)\r\n"
             ),
         }
     }
 
     fn redraw_line(&self) {
-        self.emit(&format!("\r\x1b[2K\x1b[1;32mterapp\x1b[0m:\x1b[1;34m~$\x1b[0m {}", self.line_buf));
+        self.emit(&format!("\r\x1b[2K\x1b[1;32mcinux\x1b[0m:\x1b[1;34m~$\x1b[0m {}", self.line_buf));
     }
 }
 
@@ -220,9 +239,9 @@ impl VmBackend for LocalDiagBackend {
         let rec = self.ctx.probe.recommended_backend.display_name();
         let banner = format!(
             "\x1b[2J\x1b[H\x1b[1;36m╔══════════════════════════════════════════════╗\x1b[0m\r\n\
-             \x1b[1;36m║\x1b[0m  \x1b[1;32mTerApp ARM64 Linux VM Engine\x1b[0m  (Rust Core)   \x1b[1;36m║\x1b[0m\r\n\
+             \x1b[1;36m║\x1b[0m  \x1b[1;32mCinux ARM64 Linux VM Engine\x1b[0m  (Rust Core)    \x1b[1;36m║\x1b[0m\r\n\
              \x1b[1;36m╚══════════════════════════════════════════════╝\x1b[0m\r\n\
-             Mode aktif  : \x1b[1;33mRecovery & Control Shell (terapp-sh)\x1b[0m\r\n\
+             Mode aktif  : \x1b[1;33mRecovery & Control Shell (cinux-sh)\x1b[0m\r\n\
              Rekomendasi : \x1b[1;32m{rec}\x1b[0m\r\n\
              Ketik \x1b[1mhelp\x1b[0m untuk melihat perintah, atau \x1b[1mprobe\x1b[0m untuk cek backend.\r\n\r\n"
         );

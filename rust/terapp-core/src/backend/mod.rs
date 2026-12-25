@@ -251,6 +251,19 @@ impl PtyWriter {
         }
         Ok(())
     }
+
+    pub fn resize(&self, cols: usize, rows: usize) {
+        use std::os::unix::io::AsRawFd;
+        let ws = libc::winsize {
+            ws_row: rows.max(1) as u16,
+            ws_col: cols.max(1) as u16,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        unsafe {
+            libc::ioctl(self.fd.as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
+        }
+    }
 }
 
 pub struct PtyProcess {
@@ -267,6 +280,18 @@ impl PtyProcess {
         cols: usize,
         rows: usize,
         tx_out: Sender<Vec<u8>>,
+    ) -> Result<Self, BackendError> {
+        Self::spawn_with_ctty(program, args, envs, cols, rows, tx_out, true)
+    }
+
+    pub fn spawn_with_ctty(
+        program: &str,
+        args: &[String],
+        envs: &[(String, String)],
+        cols: usize,
+        rows: usize,
+        tx_out: Sender<Vec<u8>>,
+        acquire_ctty: bool,
     ) -> Result<Self, BackendError> {
         let master_raw =
             unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
@@ -333,11 +358,18 @@ impl PtyProcess {
         if pid == 0 {
             unsafe {
                 libc::setsid();
-                let slave = libc::open(name_buf.as_ptr(), libc::O_RDWR);
+                let open_flags = if acquire_ctty {
+                    libc::O_RDWR
+                } else {
+                    libc::O_RDWR | libc::O_NOCTTY
+                };
+                let slave = libc::open(name_buf.as_ptr(), open_flags);
                 if slave < 0 {
                     libc::_exit(126);
                 }
-                libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
+                if acquire_ctty {
+                    libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
+                }
                 libc::dup2(slave, 0);
                 libc::dup2(slave, 1);
                 libc::dup2(slave, 2);

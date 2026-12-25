@@ -1,8 +1,13 @@
-package com.terapp.linux.ui.screens
+package com.cinux.linux.ui.screens
 
+import android.Manifest
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -24,6 +29,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -35,14 +41,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
-import com.terapp.linux.bridge.ActiveVmState
-import com.terapp.linux.bridge.AvfBackendBridge
-import com.terapp.linux.bridge.DeviceProbeInfo
-import com.terapp.linux.bridge.DistroEntry
-import com.terapp.linux.bridge.TerAppNative
-import com.terapp.linux.bridge.VmProfileInfo
-import com.terapp.linux.service.VmForegroundService
-import com.terapp.linux.ui.theme.TerAppColors
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.cinux.linux.bridge.ActiveVmState
+import com.cinux.linux.bridge.AvfBackendBridge
+import com.cinux.linux.bridge.DeviceProbeInfo
+import com.cinux.linux.bridge.DistroEntry
+import com.cinux.linux.bridge.TerAppNative
+import com.cinux.linux.bridge.VmProfileInfo
+import com.cinux.linux.service.VmForegroundService
+import com.cinux.linux.ui.theme.TerAppColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -53,7 +63,7 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
-private const val TAG = "TerApp"
+private const val TAG = "Cinux"
 private const val BUNDLED_INITRD_ASSET = "initramfs-alpine.cpio"
 
 @Composable
@@ -71,6 +81,17 @@ fun TerAppRoot(autostartVmId: String? = null) {
         )
     }
     var downloadState by remember { mutableStateOf(DownloadProgressState()) }
+    var nativeReady by remember { mutableStateOf(false) }
+    var pendingStorageGrant by remember { mutableStateOf(false) }
+    var storageState by remember {
+        mutableStateOf(
+            SharedStorageState(
+                permissionGranted = hasAllFilesAccess(context),
+                hostPath = resolveExternalCinuxDir().absolutePath,
+                ready = false
+            )
+        )
+    }
 
     var pendingImportVmId by remember { mutableStateOf<String?>(null) }
     var pendingImportKind by remember { mutableStateOf("disk") }
@@ -83,6 +104,113 @@ fun TerAppRoot(autostartVmId: String? = null) {
         }.onFailure { err ->
             Log.w(TAG, "reloadLists failed: ${err.message}")
         }
+    }
+
+    fun syncSharedStorage(autoEnableExistingVms: Boolean, notifyOnReady: Boolean) {
+        scope.launch {
+            val granted = hasAllFilesAccess(context)
+            val dir = resolveExternalCinuxDir()
+            val ready = withContext(Dispatchers.IO) {
+                if (!granted) {
+                    if (nativeReady) {
+                        TerAppNative.nativeSetSharedStorageDir("")
+                    }
+                    false
+                } else {
+                    if (!dir.exists()) {
+                        dir.mkdirs()
+                    }
+                    val accessible = dir.isDirectory && dir.canRead()
+                    if (nativeReady) {
+                        TerAppNative.nativeSetSharedStorageDir(if (accessible) dir.absolutePath else "")
+                    }
+                    accessible
+                }
+            }
+            storageState = SharedStorageState(
+                permissionGranted = granted,
+                hostPath = dir.absolutePath,
+                ready = ready
+            )
+            if (ready && nativeReady && autoEnableExistingVms) {
+                val currentVms = vms
+                if (currentVms.isNotEmpty() && currentVms.none { it.sharedFolderEnabled }) {
+                    withContext(Dispatchers.IO) {
+                        val enableJson = JSONObject().put("shared_folder_enabled", true).toString()
+                        currentVms.forEach { vm ->
+                            runCatching { TerAppNative.nativeUpdateVmSettings(vm.id, enableJson) }
+                        }
+                    }
+                    reloadLists()
+                }
+            }
+            if (ready && notifyOnReady) {
+                Toast.makeText(
+                    context,
+                    "Folder /sdcard/cinux siap! Restart VM jika sedang berjalan.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    val allFilesSettingsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        val notify = pendingStorageGrant
+        pendingStorageGrant = false
+        syncSharedStorage(autoEnableExistingVms = notify, notifyOnReady = notify)
+    }
+
+    val legacyStorageLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        val notify = pendingStorageGrant
+        pendingStorageGrant = false
+        syncSharedStorage(autoEnableExistingVms = notify, notifyOnReady = notify)
+    }
+
+    fun requestStoragePermission() {
+        if (hasAllFilesAccess(context)) {
+            syncSharedStorage(autoEnableExistingVms = true, notifyOnReady = true)
+            return
+        }
+        pendingStorageGrant = true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val appIntent = Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:${context.packageName}")
+            )
+            runCatching {
+                allFilesSettingsLauncher.launch(appIntent)
+            }.onFailure {
+                runCatching {
+                    allFilesSettingsLauncher.launch(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                }.onFailure { err ->
+                    pendingStorageGrant = false
+                    Toast.makeText(
+                        context,
+                        "Tidak dapat membuka pengaturan izin file: ${err.message}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        } else {
+            legacyStorageLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, nativeReady) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && nativeReady) {
+                val notify = pendingStorageGrant
+                if (notify) pendingStorageGrant = false
+                syncSharedStorage(autoEnableExistingVms = notify, notifyOnReady = notify)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     fun safeStartService(vmName: String) {
@@ -119,7 +247,7 @@ fun TerAppRoot(autostartVmId: String? = null) {
     }
 
     LaunchedEffect(Unit) {
-        val dataDir = File(context.filesDir, "terapp").apply { mkdirs() }
+        val dataDir = File(context.filesDir, "cinux").apply { mkdirs() }
         val initrdPath = withContext(Dispatchers.IO) {
             extractBundledInitrd(context, dataDir)
         }
@@ -137,6 +265,27 @@ fun TerAppRoot(autostartVmId: String? = null) {
             )
         }
         probe = TerAppNative.parseProbe(probeJson)
+        nativeReady = true
+        val initialGranted = hasAllFilesAccess(context)
+        val initialDir = resolveExternalCinuxDir()
+        val initialReady = withContext(Dispatchers.IO) {
+            if (!initialGranted) {
+                TerAppNative.nativeSetSharedStorageDir("")
+                false
+            } else {
+                if (!initialDir.exists()) {
+                    initialDir.mkdirs()
+                }
+                val accessible = initialDir.isDirectory && initialDir.canRead()
+                TerAppNative.nativeSetSharedStorageDir(if (accessible) initialDir.absolutePath else "")
+                accessible
+            }
+        }
+        storageState = SharedStorageState(
+            permissionGranted = initialGranted,
+            hostPath = initialDir.absolutePath,
+            ready = initialReady
+        )
         catalog = TerAppNative.parseCatalog(TerAppNative.nativeDistroCatalogJson())
         reloadLists()
 
@@ -163,7 +312,7 @@ fun TerAppRoot(autostartVmId: String? = null) {
         val kind = pendingImportKind
         if (uri != null && vmId != null) {
             scope.launch {
-                val destDir = File(context.filesDir, "terapp/${if (kind == "kernel") "kernels" else "disks"}")
+                val destDir = File(context.filesDir, "cinux/${if (kind == "kernel") "kernels" else "disks"}")
                 destDir.mkdirs()
                 val destFile = File(destDir, "${vmId}-${kind}.bin")
                 downloadState = DownloadProgressState(activeLabel = "Menyalin $kind...")
@@ -270,15 +419,44 @@ fun TerAppRoot(autostartVmId: String? = null) {
                 catalog = catalog,
                 activeState = activeState,
                 downloadState = downloadState,
-                onCreateVm = { name, distroId, backend, vcpus, memMb, diskMb ->
-                    runCatching {
-                        TerAppNative.nativeCreateVm(name, distroId, backend, vcpus, memMb, diskMb)
-                    }.onSuccess {
+                storageState = storageState,
+                onRequestStoragePermission = { requestStoragePermission() },
+                onCreateVm = { name, distroId, backend, vcpus, memMb, diskMb, cloneBaseImage ->
+                    scope.launch {
+                        downloadState = DownloadProgressState(
+                            activeLabel = if (cloneBaseImage) {
+                                "Menyalin image dasar untuk VM '$name'..."
+                            } else {
+                                "Menyiapkan VM '$name'..."
+                            }
+                        )
+                        val raw = withContext(Dispatchers.IO) {
+                            runCatching {
+                                TerAppNative.nativeCreateVm(
+                                    name,
+                                    distroId,
+                                    backend,
+                                    vcpus,
+                                    memMb,
+                                    diskMb,
+                                    cloneBaseImage
+                                )
+                            }.getOrElse { err ->
+                                Log.e(TAG, "nativeCreateVm failed", err)
+                                "{\"ok\":false,\"error\":\"${err.message ?: "unknown error"}\"}"
+                            }
+                        }
+                        val ok = runCatching { JSONObject(raw).optBoolean("ok", false) }.getOrDefault(false)
                         reloadLists()
-                        Toast.makeText(context, "VM '$name' dibuat", Toast.LENGTH_SHORT).show()
-                    }.onFailure { err ->
-                        Log.e(TAG, "nativeCreateVm failed", err)
-                        Toast.makeText(context, "Gagal membuat VM: ${err.message}", Toast.LENGTH_LONG).show()
+                        if (ok) {
+                            downloadState = DownloadProgressState(statusMessage = "VM '$name' dibuat")
+                            Toast.makeText(context, "VM '$name' dibuat", Toast.LENGTH_SHORT).show()
+                        } else {
+                            val errMsg = runCatching { JSONObject(raw).optString("error") }
+                                .getOrDefault("Gagal membuat VM")
+                            downloadState = DownloadProgressState(statusMessage = "Gagal: $errMsg")
+                            Toast.makeText(context, "Gagal membuat VM: $errMsg", Toast.LENGTH_LONG).show()
+                        }
                     }
                 },
                 onStartVm = { vm -> startVmProfile(vm.id, vm.name) },
@@ -296,26 +474,43 @@ fun TerAppRoot(autostartVmId: String? = null) {
                     TerAppNative.nativeSetVmNetworking(vmId, enabled)
                     reloadLists()
                 },
-                onSavePortForwards = { vmId, portForwards, lanExpose ->
+                onUpdateVmSettings = { vmId, settingsJson ->
                     val raw = runCatching {
-                        TerAppNative.nativeSetVmPortForwards(vmId, portForwards, lanExpose)
+                        TerAppNative.nativeUpdateVmSettings(vmId, settingsJson)
                     }.getOrElse { err ->
-                        Log.e(TAG, "nativeSetVmPortForwards failed", err)
-                        return@VmManagerScreen (err.message ?: "Gagal menyimpan port forward.")
+                        Log.e(TAG, "nativeUpdateVmSettings failed", err)
+                        return@VmManagerScreen (err.message ?: "Gagal menyimpan pengaturan VM.")
                     }
                     val obj = runCatching { JSONObject(raw) }.getOrNull()
                     if (obj?.optBoolean("ok", false) == true) {
                         reloadLists()
                         val msg = if (activeState.vmId == vmId && activeState.status == "running") {
-                            "Port forward tersimpan. Restart VM agar aktif."
+                            "Pengaturan tersimpan. Restart VM agar aktif."
                         } else {
-                            "Port forward tersimpan"
+                            "Pengaturan VM tersimpan"
                         }
                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                         null
                     } else {
                         obj?.optString("error")?.takeIf { it.isNotBlank() }
-                            ?: "Format port forward tidak valid."
+                            ?: "Pengaturan tidak valid."
+                    }
+                },
+                onResizeVmDisk = { vmId, newSizeMb ->
+                    val raw = runCatching {
+                        TerAppNative.nativeResizeVmDisk(vmId, newSizeMb)
+                    }.getOrElse { err ->
+                        Log.e(TAG, "nativeResizeVmDisk failed", err)
+                        return@VmManagerScreen (err.message ?: "Gagal memperbesar disk.")
+                    }
+                    val obj = runCatching { JSONObject(raw) }.getOrNull()
+                    if (obj?.optBoolean("ok", false) == true) {
+                        reloadLists()
+                        Toast.makeText(context, "Disk diperbesar ke $newSizeMb MiB", Toast.LENGTH_SHORT).show()
+                        null
+                    } else {
+                        obj?.optString("error")?.takeIf { it.isNotBlank() }
+                            ?: "Gagal memperbesar disk."
                     }
                 },
                 onImportDisk = { vmId ->
@@ -350,7 +545,7 @@ fun TerAppRoot(autostartVmId: String? = null) {
                 onDownloadDistro = { entry ->
                     val url = entry.downloadUrl ?: return@VmManagerScreen
                     scope.launch {
-                        val dlDir = File(context.filesDir, "terapp/downloads").apply { mkdirs() }
+                        val dlDir = File(context.filesDir, "cinux/downloads").apply { mkdirs() }
                         val dest = File(dlDir, entry.fileName)
                         val partFile = File(dlDir, "${entry.fileName}.part")
                         downloadState = DownloadProgressState(activeLabel = "Mengunduh ${entry.fileName}...")
@@ -386,7 +581,8 @@ fun TerAppRoot(autostartVmId: String? = null) {
                                     "uml_arm64",
                                     1,
                                     entry.defaultMemoryMb.toInt(),
-                                    entry.defaultDiskMb.toInt()
+                                    entry.defaultDiskMb.toInt(),
+                                    false
                                 )
                                 JSONObject(createJson).optJSONObject("vm")?.optString("id")
                             }
@@ -500,3 +696,16 @@ private fun downloadFile(
     onProgress(copied, total)
     true
 }.getOrDefault(false)
+
+@Suppress("DEPRECATION")
+private fun resolveExternalCinuxDir(): File = File(Environment.getExternalStorageDirectory(), "cinux")
+
+private fun hasAllFilesAccess(context: Context): Boolean =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        Environment.isExternalStorageManager()
+    } else {
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE
+        ) == PackageManager.PERMISSION_GRANTED
+    }

@@ -28,6 +28,9 @@ pub mod flags {
     pub const UNDERLINE: u8 = 1 << 2;
     pub const INVERSE: u8 = 1 << 3;
     pub const DIM: u8 = 1 << 4;
+    pub const WIDE_CHAR: u8 = 1 << 5;
+    pub const WIDE_SPACER: u8 = 1 << 6;
+    pub const HIDDEN: u8 = 1 << 7;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

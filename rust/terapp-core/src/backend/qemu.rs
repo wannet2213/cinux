@@ -59,7 +59,12 @@ pub fn build_qemu_args(profile: &VmProfile) -> Vec<String> {
     }
     if !profile.disk_path.is_empty() {
         args.push("-drive".into());
-        args.push(format!("file={},format=raw,if=virtio", profile.disk_path));
+        let ro = if profile.disk_readonly {
+            ",readonly=on"
+        } else {
+            ""
+        };
+        args.push(format!("file={},format=raw,if=virtio{ro}", profile.disk_path));
     }
     let mut netdev = String::from("user,id=net0");
     if profile.net_enabled {
@@ -79,11 +84,19 @@ pub fn build_qemu_args(profile: &VmProfile) -> Vec<String> {
             }
         }
     }
+    let net_dev_arg = if !profile.mac_address.trim().is_empty() {
+        format!(
+            "virtio-net-device,netdev=net0,mac={}",
+            profile.mac_address.trim()
+        )
+    } else {
+        "virtio-net-device,netdev=net0".to_string()
+    };
     args.extend([
         "-netdev".into(),
         netdev,
         "-device".into(),
-        "virtio-net-device,netdev=net0".into(),
+        net_dev_arg,
     ]);
     args
 }
