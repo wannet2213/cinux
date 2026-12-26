@@ -1,5 +1,5 @@
 use super::uml_net::{create_uml_net_socketpair, ForwardTarget, UmlNetBridge, UmlNetConfig, UmlNetHandle};
-use super::{cleanup_orphan_uml_processes, BackendError, PtyProcess, VmBackend, VmState};
+use super::{BackendError, PtyProcess, VmBackend, VmState};
 use crate::config::{normalize_port_forwards, BackendKind, VmProfile};
 use crate::disk::inspect_disk;
 use std::os::unix::io::AsRawFd;
@@ -82,6 +82,25 @@ pub fn write_padded_boot_image(path: &Path, script: &str) -> std::io::Result<()>
     std::fs::write(path, buf)
 }
 
+fn sanitize_vm_dir_name(id: &str) -> String {
+    let cleaned: String = id
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "default".into()
+    } else {
+        cleaned
+    }
+}
+
 pub fn build_uml_invocation(
     profile: &VmProfile,
     native_lib_dir: &str,
@@ -142,10 +161,11 @@ pub fn build_uml_invocation(
     }
 
     let data_path = Path::new(data_dir);
-    let uml_home = data_path.join("uml_home");
-    let uml_tmp = data_path.join("uml_tmp");
+    let safe_id = sanitize_vm_dir_name(&profile.id);
+    let uml_home = data_path.join("uml_home").join(&safe_id);
+    let uml_tmp = data_path.join("uml_tmp").join(&safe_id);
     let uml_empty = data_path.join("uml_empty");
-    let boot_img = data_path.join("uml_boot").join("boot.img");
+    let boot_img = data_path.join("uml_boot").join(&safe_id).join("boot.img");
 
     let active_hostfs_dir = if profile.shared_folder_enabled {
         shared_storage_dir
@@ -1151,9 +1171,10 @@ impl VmBackend for UmlBackend {
         rows: usize,
     ) -> Result<(), BackendError> {
         let data_path = Path::new(&self.data_dir);
-        let uml_home = data_path.join("uml_home");
-        let uml_tmp = data_path.join("uml_tmp");
-        let uml_boot = data_path.join("uml_boot");
+        let safe_id = sanitize_vm_dir_name(&profile.id);
+        let uml_home = data_path.join("uml_home").join(&safe_id);
+        let uml_tmp = data_path.join("uml_tmp").join(&safe_id);
+        let uml_boot = data_path.join("uml_boot").join(&safe_id);
         let uml_empty = data_path.join("uml_empty");
         std::fs::create_dir_all(&uml_home)?;
         std::fs::create_dir_all(&uml_tmp)?;
@@ -1174,7 +1195,6 @@ impl VmBackend for UmlBackend {
             None
         };
 
-        cleanup_orphan_uml_processes();
         cleanup_stale_uml_tmp(&uml_tmp);
 
         let (program, args, envs) = build_uml_invocation(
@@ -1360,13 +1380,11 @@ impl VmBackend for UmlBackend {
                     if let Some(mut bridge) = self.net_bridge.take() {
                         bridge.stop();
                     }
-                    cleanup_orphan_uml_processes();
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }
             p.stop();
-            cleanup_orphan_uml_processes();
         }
         if let Some(mut bridge) = self.net_bridge.take() {
             bridge.stop();

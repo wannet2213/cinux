@@ -210,7 +210,14 @@ pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeStopVm(
 ) -> jstring {
     if let Some(rt) = RUNTIME.get() {
         rt.stop_vm();
-        let resp = rt.start_diagnostic_shell();
+        let st = rt.active_state();
+        let resp = terapp_core::StartVmResponse {
+            ok: true,
+            vm_id: st.vm_id.unwrap_or_default(),
+            active_backend: st.backend,
+            message: "VM dihentikan.".into(),
+            avf_launch_spec: None,
+        };
         let out = serde_json::to_string(&resp).unwrap_or_else(|e| err_json(&e.to_string()));
         to_jstring(&mut env, &out)
     } else {
@@ -584,4 +591,126 @@ pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeNotifyNetw
     if let Some(rt) = RUNTIME.get() {
         rt.notify_network_changed();
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeListLocalSessionsJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = match RUNTIME.get() {
+        Some(rt) => serde_json::to_string(&rt.list_local_sessions())
+            .unwrap_or_else(|_| "[]".into()),
+        None => "[]".into(),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeNewLocalSession(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.new_local_session() {
+            Ok(session) => serde_json::json!({ "ok": true, "session": session }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSelectLocalSession(
+    mut env: JNIEnv,
+    _cls: JClass,
+    session_id: jint,
+) -> jstring {
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.select_local_session(session_id.max(0) as u32) {
+            Ok(session) => serde_json::json!({ "ok": true, "session": session }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeCloseLocalSession(
+    mut env: JNIEnv,
+    _cls: JClass,
+    session_id: jint,
+) -> jstring {
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.close_local_session(session_id.max(0) as u32) {
+            Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeListTerminalTabsJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = match RUNTIME.get() {
+        Some(rt) => serde_json::to_string(&rt.list_terminal_tabs())
+            .unwrap_or_else(|_| "[]".into()),
+        None => "[]".into(),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSelectTerminalTab(
+    mut env: JNIEnv,
+    _cls: JClass,
+    tab_key: JString,
+) -> jstring {
+    let key = jstr(&mut env, tab_key);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.select_terminal_tab(&key) {
+            Ok(tab) => serde_json::json!({ "ok": true, "tab": tab }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeStopVmById(
+    mut env: JNIEnv,
+    _cls: JClass,
+    vm_id: JString,
+) -> jstring {
+    let id = jstr(&mut env, vm_id);
+    let out = match RUNTIME.get() {
+        Some(rt) => {
+            let stopped = rt.stop_vm_by_id(&id);
+            serde_json::json!({ "ok": stopped }).to_string()
+        }
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeStopAllVms(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = match RUNTIME.get() {
+        Some(rt) => {
+            rt.stop_all_vms();
+            serde_json::json!({ "ok": true }).to_string()
+        }
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
 }

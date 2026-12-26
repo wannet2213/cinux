@@ -6,6 +6,7 @@ import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,17 +24,21 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -42,6 +47,8 @@ import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -76,6 +83,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.cinux.linux.bridge.ActiveVmState
+import com.cinux.linux.bridge.TerminalTabInfo
 import com.cinux.linux.bridge.TerAppNative
 import com.cinux.linux.bridge.TerminalSnapshot
 import com.cinux.linux.bridge.VmProfileInfo
@@ -117,6 +125,12 @@ private fun pasteTextToTerminal(text: String, bracketedPaste: Boolean) {
 fun TerminalScreen(
     activeState: ActiveVmState,
     activeVm: VmProfileInfo? = null,
+    terminalTabs: List<TerminalTabInfo> = emptyList(),
+    availableVms: List<VmProfileInfo> = emptyList(),
+    onSelectTab: (String) -> Unit = {},
+    onCloseTab: (TerminalTabInfo) -> Unit = {},
+    onNewLocalSession: () -> Unit = {},
+    onStartVm: (VmProfileInfo) -> Unit = {},
     onBootLinux: () -> Unit,
     onStopVm: () -> Unit,
     onUpdatePortForwards: (vmId: String, portForwards: String, lanExpose: Boolean) -> String? = { _, _, _ -> null },
@@ -134,6 +148,7 @@ fun TerminalScreen(
     var selection by remember { mutableStateOf<TerminalSelection?>(null) }
     var showClipboardDialog by remember { mutableStateOf(false) }
     var showPortForwardDialog by remember { mutableStateOf(false) }
+    var showTabBar by remember { mutableStateOf(true) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
 
     fun copyCurrentSelection(): Boolean {
@@ -252,6 +267,10 @@ fun TerminalScreen(
         }
     }
 
+    val isLocalTerminal = activeState.vmId == null ||
+        activeState.vmId == "diag" ||
+        activeState.vmId.startsWith("local:")
+
     Column(modifier = modifier.fillMaxSize().background(TerAppColors.Background)) {
         // Fixed-height top bar swaps in-place between VM Header and Selection Action Bar
         // so entering/exiting selection never resizes the terminal canvas.
@@ -339,7 +358,7 @@ fun TerminalScreen(
                                 .background(dotColor)
                         )
                         Text(
-                            text = activeState.vmName ?: "cinux-sh",
+                            text = activeState.vmName ?: "Android Terminal",
                             color = TerAppColors.TextPrimary,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -367,7 +386,7 @@ fun TerminalScreen(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (activeState.vmId == null || activeState.vmId == "diag") {
+                        if (isLocalTerminal) {
                             Row(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(6.dp))
@@ -427,7 +446,46 @@ fun TerminalScreen(
                         }
                         Box(
                             modifier = Modifier
-                                .size(width = 30.dp, height = 32.dp)
+                                .height(32.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(
+                                    if (showTabBar) TerAppColors.Cyan.copy(alpha = 0.14f)
+                                    else TerAppColors.SurfaceElevated
+                                )
+                                .border(
+                                    1.dp,
+                                    if (showTabBar) TerAppColors.Cyan.copy(alpha = 0.55f)
+                                    else TerAppColors.Border,
+                                    RoundedCornerShape(6.dp)
+                                )
+                                .clickable { showTabBar = !showTabBar }
+                                .padding(horizontal = 5.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(1.dp)
+                            ) {
+                                Text(
+                                    text = "${terminalTabs.size.coerceAtLeast(1)}",
+                                    color = if (showTabBar) TerAppColors.Cyan else TerAppColors.TextMuted,
+                                    fontSize = 10.sp,
+                                    fontFamily = MonoFont,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                                Icon(
+                                    imageVector = if (showTabBar) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                                    contentDescription = if (showTabBar) "Sembunyikan tab bar" else "Tampilkan tab bar",
+                                    tint = if (showTabBar) TerAppColors.Cyan else TerAppColors.TextMuted,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(width = 26.dp, height = 32.dp)
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(TerAppColors.SurfaceElevated)
                                 .border(1.dp, TerAppColors.Border, RoundedCornerShape(6.dp))
@@ -438,7 +496,7 @@ fun TerminalScreen(
                         }
                         Box(
                             modifier = Modifier
-                                .size(width = 30.dp, height = 32.dp)
+                                .size(width = 26.dp, height = 32.dp)
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(TerAppColors.SurfaceElevated)
                                 .border(1.dp, TerAppColors.Border, RoundedCornerShape(6.dp))
@@ -479,6 +537,18 @@ fun TerminalScreen(
             }
         }
         HorizontalDivider(color = TerAppColors.Border)
+
+        if (showTabBar) {
+            UnifiedTerminalTabBar(
+                tabs = terminalTabs,
+                availableVms = availableVms,
+                onSelectTab = onSelectTab,
+                onCloseTab = onCloseTab,
+                onNewLocalSession = onNewLocalSession,
+                onStartVm = onStartVm
+            )
+            HorizontalDivider(color = TerAppColors.Border)
+        }
 
         // Hardware-accelerated Rust-backed terminal canvas with floating status pill overlay
         Box(
@@ -793,7 +863,7 @@ private fun ClipboardDialog(
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                            "Akses dari Linux VM (OSC 52):",
+                            "Akses dari Terminal / Linux VM (OSC 52):",
                             color = TerAppColors.Cyan,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold
@@ -872,7 +942,166 @@ private fun backendShortLabel(kind: String): String = when (kind) {
     "kvm_rust_vmm" -> "KVM"
     "uml_arm64" -> "UML"
     "qemu_aarch64" -> "QEMU"
-    else -> "SH"
+    else -> "TERM"
+}
+
+@Composable
+private fun UnifiedTerminalTabBar(
+    tabs: List<TerminalTabInfo>,
+    availableVms: List<VmProfileInfo>,
+    onSelectTab: (String) -> Unit,
+    onCloseTab: (TerminalTabInfo) -> Unit,
+    onNewLocalSession: () -> Unit,
+    onStartVm: (VmProfileInfo) -> Unit
+) {
+    var showAddMenu by remember { mutableStateOf(false) }
+    val runningVmIds = remember(tabs) {
+        tabs.filter { it.kind == "vm" && it.running }.map { it.id }.toSet()
+    }
+    val stoppedVms = remember(availableVms, runningVmIds) {
+        availableVms.filter { it.id !in runningVmIds }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(34.dp)
+            .background(TerAppColors.Surface)
+            .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            tabs.forEach { tabItem ->
+                val isVm = tabItem.kind == "vm"
+                val accent = if (isVm) TerAppColors.Emerald else TerAppColors.Cyan
+                val bg = if (tabItem.active) accent.copy(alpha = 0.16f) else TerAppColors.SurfaceElevated
+                val borderColor = if (tabItem.active) accent else TerAppColors.Border
+                val dotColor = if (tabItem.running) TerAppColors.Emerald else TerAppColors.Amber
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(bg)
+                        .border(1.dp, borderColor, RoundedCornerShape(6.dp))
+                        .clickable { onSelectTab(tabItem.key) }
+                        .padding(start = 6.dp, end = 4.dp, top = 3.dp, bottom = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(dotColor)
+                    )
+                    if (isVm) {
+                        Text(
+                            text = "VM",
+                            color = accent,
+                            fontSize = 9.sp,
+                            fontFamily = MonoFont,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                    Text(
+                        text = tabItem.title,
+                        color = if (tabItem.active) accent else TerAppColors.TextPrimary,
+                        fontSize = 10.sp,
+                        fontFamily = MonoFont,
+                        fontWeight = if (tabItem.active) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        softWrap = false,
+                        modifier = Modifier.widthIn(max = 140.dp)
+                    )
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = if (isVm) "Hentikan ${tabItem.title}" else "Tutup ${tabItem.title}",
+                        tint = TerAppColors.TextMuted,
+                        modifier = Modifier
+                            .size(14.dp)
+                            .clip(CircleShape)
+                            .clickable { onCloseTab(tabItem) }
+                            .padding(1.dp)
+                    )
+                }
+            }
+        }
+        Box {
+            Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(TerAppColors.SurfaceElevated)
+                    .border(1.dp, TerAppColors.Border, RoundedCornerShape(6.dp))
+                    .clickable {
+                        if (stoppedVms.isEmpty()) {
+                            onNewLocalSession()
+                        } else {
+                            showAddMenu = true
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Add,
+                    contentDescription = "Tambah tab atau jalankan VM",
+                    tint = TerAppColors.Emerald,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+            DropdownMenu(
+                expanded = showAddMenu,
+                onDismissRequest = { showAddMenu = false },
+                containerColor = TerAppColors.SurfaceElevated
+            ) {
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            "+ Terminal Android",
+                            color = TerAppColors.Cyan,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    onClick = {
+                        showAddMenu = false
+                        onNewLocalSession()
+                    }
+                )
+                if (stoppedVms.isNotEmpty()) {
+                    HorizontalDivider(color = TerAppColors.Border)
+                    stoppedVms.forEach { vm ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    "▶ ${vm.name}",
+                                    color = TerAppColors.Emerald,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            onClick = {
+                                showAddMenu = false
+                                onStartVm(vm)
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 internal fun suggestFreeHostPort(existingTokens: List<String>, targetPort: Int?): String {

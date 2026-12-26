@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -86,6 +87,7 @@ fun VmManagerScreen(
     vms: List<VmProfileInfo>,
     catalog: List<DistroEntry>,
     activeState: ActiveVmState,
+    runningVmIds: Set<String> = emptySet(),
     downloadState: DownloadProgressState,
     storageState: SharedStorageState,
     recommendedBackend: String,
@@ -95,7 +97,8 @@ fun VmManagerScreen(
     onRequestStoragePermission: () -> Unit,
     onCreateVm: (name: String, distroId: String, backend: String, vcpus: Int, memMb: Int, diskMb: Int, cloneBaseImage: Boolean, initMode: String) -> Unit,
     onStartVm: (VmProfileInfo) -> Unit,
-    onStopVm: () -> Unit,
+    onOpenVmTab: (String) -> Unit = {},
+    onStopVm: (String) -> Unit,
     onDeleteVm: (String) -> Unit,
     onToggleNet: (String, Boolean) -> Unit,
     onUpdateVmSettings: (vmId: String, settingsJson: String) -> String?,
@@ -138,8 +141,12 @@ fun VmManagerScreen(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    "Image Debian / Armbian native tanpa translasi x86",
-                    color = TerAppColors.TextMuted,
+                    if (runningVmIds.size >= 2) {
+                        "${runningVmIds.size} VM aktif berjalan bersamaan"
+                    } else {
+                        "Image Debian / Armbian native tanpa translasi x86"
+                    },
+                    color = if (runningVmIds.size >= 2) TerAppColors.Emerald else TerAppColors.TextMuted,
                     fontSize = 12.sp,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
@@ -252,13 +259,14 @@ fun VmManagerScreen(
                 }
             } else {
                 items(vms, key = { "vm:${it.id}" }) { vm ->
-                    val isRunning = activeState.vmId == vm.id && activeState.status == "running"
+                    val isRunning = vm.id in runningVmIds || (activeState.vmId == vm.id && activeState.status == "running")
                     VmCard(
                         vm = vm,
                         isRunning = isRunning,
                         recommendedBackend = recommendedBackend,
                         onStart = { onStartVm(vm) },
-                        onStop = onStopVm,
+                        onOpenTab = { onOpenVmTab(vm.id) },
+                        onStop = { onStopVm(vm.id) },
                         onDelete = { deleteTarget = vm },
                         onToggleNet = { enabled -> onToggleNet(vm.id, enabled) },
                         onOpenSettings = { tabIdx -> settingsTarget = vm to tabIdx },
@@ -293,7 +301,7 @@ fun VmManagerScreen(
         val freshVm = vms.firstOrNull { it.id == targetVm.id } ?: targetVm
         VmSettingsDialog(
             vm = freshVm,
-            isRunning = activeState.vmId == freshVm.id && activeState.status == "running",
+            isRunning = freshVm.id in runningVmIds || (activeState.vmId == freshVm.id && activeState.status == "running"),
             initialTab = initialTab,
             storageState = storageState,
             onRequestStoragePermission = onRequestStoragePermission,
@@ -306,7 +314,7 @@ fun VmManagerScreen(
     }
 
     deleteTarget?.let { target ->
-        val isRunning = activeState.vmId == target.id && activeState.status == "running"
+        val isRunning = target.id in runningVmIds || (activeState.vmId == target.id && activeState.status == "running")
         val diskDetail = if (target.diskPath.isNotEmpty()) {
             "File disk ${target.diskPath.substringAfterLast('/')} (${target.diskSizeMb} MiB) akan dihapus permanen."
         } else {
@@ -463,6 +471,7 @@ private fun VmCard(
     isRunning: Boolean,
     recommendedBackend: String,
     onStart: () -> Unit,
+    onOpenTab: () -> Unit,
     onStop: () -> Unit,
     onDelete: () -> Unit,
     onToggleNet: (Boolean) -> Unit,
@@ -499,6 +508,24 @@ private fun VmCard(
             )
             Spacer(Modifier.width(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (isRunning) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(TerAppColors.Emerald.copy(alpha = 0.14f))
+                            .border(1.dp, TerAppColors.Emerald.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                            .clickable(onClick = onOpenTab),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.Terminal,
+                            contentDescription = "Buka tab terminal VM",
+                            tint = TerAppColors.Emerald,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
                 Box(
                     modifier = Modifier
                         .size(40.dp)

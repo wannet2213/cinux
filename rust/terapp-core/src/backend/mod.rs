@@ -1,3 +1,4 @@
+pub mod android_shell;
 pub mod avf;
 pub mod kvm;
 pub mod local_diag;
@@ -11,6 +12,8 @@ use std::collections::VecDeque;
 use std::ffi::CString;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{FromRawFd, OwnedFd};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -273,6 +276,7 @@ pub struct PtyProcess {
     master: OwnedFd,
     child_pid: libc::pid_t,
     state: Arc<Mutex<VmState>>,
+    stopping: Arc<AtomicBool>,
 }
 
 impl PtyProcess {
@@ -284,7 +288,7 @@ impl PtyProcess {
         rows: usize,
         tx_out: Sender<Vec<u8>>,
     ) -> Result<Self, BackendError> {
-        Self::spawn_with_ctty(program, args, envs, cols, rows, tx_out, true)
+        Self::spawn_full(program, args, envs, cols, rows, tx_out, true, None, None, false)
     }
 
     pub fn spawn_with_ctty(
@@ -296,7 +300,18 @@ impl PtyProcess {
         tx_out: Sender<Vec<u8>>,
         acquire_ctty: bool,
     ) -> Result<Self, BackendError> {
-        Self::spawn_with_options(program, args, envs, cols, rows, tx_out, acquire_ctty, None)
+        Self::spawn_full(
+            program,
+            args,
+            envs,
+            cols,
+            rows,
+            tx_out,
+            acquire_ctty,
+            None,
+            None,
+            false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -309,6 +324,33 @@ impl PtyProcess {
         tx_out: Sender<Vec<u8>>,
         acquire_ctty: bool,
         inherit_fd: Option<(std::os::unix::io::RawFd, std::os::unix::io::RawFd)>,
+    ) -> Result<Self, BackendError> {
+        Self::spawn_full(
+            program,
+            args,
+            envs,
+            cols,
+            rows,
+            tx_out,
+            acquire_ctty,
+            inherit_fd,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_full(
+        program: &str,
+        args: &[String],
+        envs: &[(String, String)],
+        cols: usize,
+        rows: usize,
+        tx_out: Sender<Vec<u8>>,
+        acquire_ctty: bool,
+        inherit_fd: Option<(std::os::unix::io::RawFd, std::os::unix::io::RawFd)>,
+        cwd: Option<&Path>,
+        emit_exit_notice: bool,
     ) -> Result<Self, BackendError> {
         let master_raw =
             unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
@@ -361,6 +403,14 @@ impl PtyProcess {
         let mut env_ptrs: Vec<*const libc::c_char> = c_envs.iter().map(|s| s.as_ptr()).collect();
         env_ptrs.push(std::ptr::null());
 
+        let c_cwd = match cwd {
+            Some(dir) => Some(
+                CString::new(dir.to_string_lossy().as_bytes())
+                    .map_err(|e| BackendError::InvalidConfig(format!("invalid cwd path: {e}")))?,
+            ),
+            None => None,
+        };
+
         let sys_open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
         let max_fd = if sys_open_max > 0 {
             (sys_open_max as libc::c_int).clamp(256, 4096)
@@ -408,6 +458,9 @@ impl PtyProcess {
                         libc::close(fd);
                     }
                 }
+                if let Some(ref dir) = c_cwd {
+                    libc::chdir(dir.as_ptr());
+                }
                 if envs.is_empty() {
                     libc::execv(c_prog.as_ptr(), arg_ptrs.as_ptr());
                 } else {
@@ -428,6 +481,8 @@ impl PtyProcess {
 
         let state = Arc::new(Mutex::new(VmState::Running));
         let state_bg = Arc::clone(&state);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stopping_bg = Arc::clone(&stopping);
         std::thread::Builder::new()
             .name("terapp-pty-reader".into())
             .spawn(move || {
@@ -451,6 +506,34 @@ impl PtyProcess {
                     }
                 }
                 unsafe { libc::close(reader_fd) };
+                if emit_exit_notice && !stopping_bg.load(Ordering::Acquire) {
+                    let mut reason = "completed".to_string();
+                    for _ in 0..10 {
+                        if stopping_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let mut status: libc::c_int = 0;
+                        let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+                        if rc == pid {
+                            if libc::WIFEXITED(status) {
+                                reason = format!("code {}", libc::WEXITSTATUS(status));
+                            } else if libc::WIFSIGNALED(status) {
+                                reason = format!("signal {}", libc::WTERMSIG(status));
+                            }
+                            break;
+                        }
+                        if rc < 0 {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    if !stopping_bg.load(Ordering::Acquire) {
+                        let msg = format!(
+                            "\r\n\x1b[1;33m[Process completed ({reason}) - tekan Enter untuk mulai ulang]\x1b[0m\r\n"
+                        );
+                        let _ = tx_out.send(msg.into_bytes());
+                    }
+                }
                 if let Ok(mut st) = state_bg.lock() {
                     *st = VmState::Stopped;
                 }
@@ -460,6 +543,7 @@ impl PtyProcess {
             master,
             child_pid: pid,
             state,
+            stopping,
         })
     }
 
@@ -531,6 +615,7 @@ impl PtyProcess {
     }
 
     pub fn stop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
         if self.child_pid > 0 {
             let pid = self.child_pid;
             // Capture descendants (including setsid()'d libuml_kernel.so) before signaling parent.

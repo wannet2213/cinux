@@ -54,7 +54,7 @@ class VmForegroundService : Service() {
             ACTION_STOP -> {
                 releaseWakeLock()
                 AvfBackendBridge.stop()
-                runCatching { TerAppNative.nativeStopVm() }
+                runCatching { TerAppNative.nativeStopAllVms() }
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY

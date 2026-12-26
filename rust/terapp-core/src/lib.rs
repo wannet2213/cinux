@@ -13,7 +13,9 @@ pub use config::{
     PortForwardRule, VmProfile, VmSettingsUpdate,
 };
 pub use probe::{DeviceProbe, ProbeInput};
-pub use session::{ActiveStateSnapshot, StartVmResponse, TerAppRuntime};
+pub use session::{
+    ActiveStateSnapshot, LocalSessionInfo, StartVmResponse, TerAppRuntime, TerminalTabInfo,
+};
 pub use terapp_term::ClipboardEvent;
 
 #[cfg(test)]
@@ -146,7 +148,7 @@ mod tests {
         assert!(args.iter().any(|a| a.starts_with("initrd=")));
         assert!(args.contains(&"rdinit=/bin/sh".to_string()));
         assert!(args.iter().any(|a| a.starts_with("stub_exe=")));
-        assert!(args.iter().any(|a| a.starts_with("ubd1r=") && a.ends_with("uml_boot/boot.img")));
+        assert!(args.iter().any(|a| a.starts_with("ubd1r=") && a.ends_with("uml_boot/alpine-uml-instant/boot.img")));
         assert!(args.contains(&"con0=fd:0,fd:1".to_string()));
         assert!(envs.iter().any(|(k, _)| k == "TMPDIR"));
 
@@ -198,6 +200,17 @@ mod tests {
         }));
     }
 
+    fn wait_for_text(rt: &TerAppRuntime, needle: &str, timeout_ms: u64) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let txt = rt.visible_text();
+            if txt.contains(needle) || std::time::Instant::now() >= deadline {
+                return txt;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     #[test]
     fn runtime_diag_shell_and_vm_persistence() {
         let dir = tempfile::tempdir().unwrap();
@@ -238,10 +251,10 @@ mod tests {
         let reloaded = VmProfile::load_all(dir.path());
         assert!(reloaded.iter().any(|v| v.id == created.id));
 
-        rt.write_input(b"dtb-check\r");
-        std::thread::sleep(Duration::from_millis(80));
-        let txt = rt.visible_text();
-        assert!(txt.contains("DTB OK"), "expected DTB OK in:\n{txt}");
+        let _ = wait_for_text(&rt, "Cinux Android Terminal", 2000);
+        rt.write_input(b"echo CINUX_PTY_OK\r");
+        let txt = wait_for_text(&rt, "CINUX_PTY_OK", 2000);
+        assert!(txt.contains("CINUX_PTY_OK"), "expected CINUX_PTY_OK in:\n{txt}");
 
         let snap = rt.poll_snapshot(0);
         assert!(snap.is_some());
@@ -565,7 +578,7 @@ mod tests {
         .unwrap();
         let expected_hostfs = format!("hostfs={}", data_dir.join("uml_empty").to_string_lossy());
         assert!(args.contains(&expected_hostfs), "missing {expected_hostfs} in {args:?}");
-        assert!(args.iter().any(|a| a.starts_with("ubd1r=") && a.ends_with("uml_boot/boot.img")));
+        assert!(args.iter().any(|a| a.starts_with("ubd1r=") && a.ends_with(&format!("uml_boot/{}/boot.img", vm.id))));
 
         let online = generate_uml_boot_script(&vm, true, false, 60, 24);
         assert!(online.contains("vec0"));
@@ -867,10 +880,19 @@ mod tests {
             None,
         );
         rt.set_shared_storage_dir(Some(shared_dir.clone()));
+        let _ = wait_for_text(&rt, "Cinux Android Terminal", 2000);
         rt.write_input(b"clip set halo-terapp\r");
-        std::thread::sleep(Duration::from_millis(80));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut ev = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(found) = rt.poll_clipboard_event() {
+                ev = Some(found);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
         assert_eq!(
-            rt.poll_clipboard_event(),
+            ev,
             Some(ClipboardEvent::Write {
                 selection: "c".into(),
                 text: "halo-terapp".into(),
@@ -888,7 +910,8 @@ mod tests {
             test_probe_input("/nonexistent"),
             None,
         ));
-        std::thread::sleep(Duration::from_millis(60));
+        let _ = wait_for_text(&rt, "Cinux Android Terminal", 2000);
+        std::thread::sleep(Duration::from_millis(120));
         let snap = rt.poll_snapshot(0).expect("initial snapshot");
         let rev = u64::from_le_bytes(snap[16..24].try_into().unwrap());
 
@@ -896,7 +919,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         let handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
-            rt_sender.write_input(b"dtb-check\r");
+            rt_sender.write_input(b"echo WAKE_OK\r");
         });
 
         let woke = rt.wait_for_update(rev, 2000);
@@ -907,6 +930,252 @@ mod tests {
             elapsed < Duration::from_millis(600),
             "expected immediate Condvar wakeup, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn local_android_terminal_multi_session_and_ctrl_c_and_respawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = TerAppRuntime::init(
+            dir.path().to_path_buf(),
+            test_probe_input("/nonexistent"),
+            None,
+        );
+        let _ = wait_for_text(&rt, "Cinux Android Terminal", 2000);
+
+        let home_dir = dir.path().join("home");
+        let rc_path = home_dir.join(".cinuxrc");
+        assert!(rc_path.exists(), ".cinuxrc must exist in $HOME");
+        let sh_check = std::process::Command::new("/bin/sh")
+            .args(["-n", &rc_path.to_string_lossy()])
+            .output()
+            .unwrap();
+        assert!(
+            sh_check.status.success(),
+            ".cinuxrc failed /bin/sh -n: {}",
+            String::from_utf8_lossy(&sh_check.stderr)
+        );
+
+        let home_alias = dir.path().join("home_alias");
+        std::os::unix::fs::symlink(&home_dir, &home_alias).unwrap();
+        std::fs::create_dir_all(home_dir.join("sub")).unwrap();
+        let pwd_check = std::process::Command::new("/bin/sh")
+            .env("HOME", &home_alias)
+            .args([
+                "-c",
+                ". \"$HOME/.cinuxrc\"; PWD=\"$HOME\"; printf '%s|' \"$(_cinux_pwd)\"; PWD=\"$(cd \"$HOME/sub\" && pwd -P)\"; printf '%s' \"$(_cinux_pwd)\"",
+            ])
+            .output()
+            .unwrap();
+        assert!(pwd_check.status.success());
+        assert_eq!(String::from_utf8_lossy(&pwd_check.stdout), "~|~/sub");
+
+        let sessions1 = rt.list_local_sessions();
+        assert_eq!(sessions1.len(), 1);
+        let s1_id = sessions1[0].id;
+        assert!(sessions1[0].active && sessions1[0].running);
+
+        // Confirm cwd is <data_dir>/home
+        rt.write_input(b"pwd\r");
+        let home_str = home_dir.to_string_lossy().into_owned();
+        let txt_pwd = wait_for_text(&rt, &home_str, 2000);
+        assert!(txt_pwd.contains(&home_str), "expected pwd {home_str} in:\n{txt_pwd}");
+
+        // Session 2 has isolated buffer
+        let s2 = rt.new_local_session().unwrap();
+        assert_ne!(s2.id, s1_id);
+        let _ = wait_for_text(&rt, "Cinux Android Terminal", 2000);
+        rt.write_input(b"echo ONLY_IN_S2\r");
+        let txt_s2 = wait_for_text(&rt, "ONLY_IN_S2", 2000);
+        assert!(txt_s2.contains("ONLY_IN_S2"));
+        let rev_s2 = u64::from_le_bytes(rt.poll_snapshot(0).unwrap()[16..24].try_into().unwrap());
+
+        // Switching back bumps revision strictly beyond rev_s2 and isolates buffer
+        rt.select_local_session(s1_id).unwrap();
+        let snap_s1 = rt.poll_snapshot(rev_s2).expect("switch must force new snapshot");
+        let rev_s1 = u64::from_le_bytes(snap_s1[16..24].try_into().unwrap());
+        assert!(rev_s1 > rev_s2, "rev_s1={rev_s1} should exceed rev_s2={rev_s2}");
+        let txt_s1 = rt.visible_text();
+        assert!(txt_s1.contains(&home_str), "expected S1 pwd preserved in:\n{txt_s1}");
+        assert!(!txt_s1.contains("ONLY_IN_S2"), "S1 buffer must not leak S2 output:\n{txt_s1}");
+
+        // Ctrl+C interrupts foreground sleep 30
+        rt.write_input(b"sleep 30\r");
+        std::thread::sleep(Duration::from_millis(120));
+        rt.write_input(b"\x03");
+        std::thread::sleep(Duration::from_millis(80));
+        rt.write_input(b"echo AFTER_INT\r");
+        let txt_int = wait_for_text(&rt, "AFTER_INT", 2000);
+        assert!(txt_int.contains("AFTER_INT"), "Ctrl+C should interrupt sleep:\n{txt_int}");
+
+        // Exit prints completion notice and Enter respawns a working shell
+        rt.write_input(b"exit\r");
+        let txt_exit = wait_for_text(&rt, "[Process completed", 2500);
+        assert!(txt_exit.contains("[Process completed"), "expected exit notice in:\n{txt_exit}");
+        rt.write_input(b"\r");
+        std::thread::sleep(Duration::from_millis(150));
+        rt.write_input(b"echo RESPAWNED\r");
+        let txt_respawn = wait_for_text(&rt, "RESPAWNED", 2000);
+        assert!(txt_respawn.contains("RESPAWNED"), "expected respawned shell in:\n{txt_respawn}");
+
+        // Closing Session 2 leaves Session 1; closing Session 1 auto-creates a fresh session
+        rt.close_local_session(s2.id).unwrap();
+        assert_eq!(rt.list_local_sessions().len(), 1);
+        rt.close_local_session(s1_id).unwrap();
+        let after_close_all = rt.list_local_sessions();
+        assert_eq!(after_close_all.len(), 1);
+        assert_ne!(after_close_all[0].id, s1_id);
+        assert!(after_close_all[0].active);
+    }
+
+    #[test]
+    fn local_diag_backend_builtin_commands_still_work() {
+        use crate::backend::local_diag::{LocalDiagBackend, LocalDiagContext};
+        use crate::backend::VmBackend;
+
+        let probe = crate::probe::probe_device(&test_probe_input("/nonexistent"));
+        let vms = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let create_hook: crate::backend::local_diag::CreateVmHook =
+            std::sync::Arc::new(|_| Err("unused".into()));
+        let mut diag = LocalDiagBackend::new(LocalDiagContext {
+            probe,
+            vms,
+            create_vm: create_hook,
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        diag.start(&sample_vm("diag", "local"), tx, 80, 24).unwrap();
+        diag.write_input(b"dtb-check\rprobe\rclip set hi\r").unwrap();
+        let mut combined = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            combined.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        assert!(combined.contains("DTB OK"), "missing DTB OK in:\n{combined}");
+        assert!(combined.contains("[Backend Probe]"), "missing probe output in:\n{combined}");
+        assert!(combined.contains("]52;c;"), "missing OSC 52 output in:\n{combined}");
+    }
+
+    #[test]
+    fn multi_vm_per_vm_paths_are_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib_dir = dir.path().join("libs");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::write(lib_dir.join("libuml_kernel.so"), b"stub").unwrap();
+        std::fs::write(lib_dir.join("libuml_stub.so"), b"stub").unwrap();
+        let disk = dir.path().join("vm.ext4");
+        write_test_ext4_image(&disk);
+
+        let mut vm1 = sample_vm("vm-alpha", "alpine-openrc-arm64");
+        vm1.disk_path = disk.to_string_lossy().into_owned();
+        vm1.init_mode = "openrc".into();
+        let mut vm2 = sample_vm("vm/beta:2", "alpine-openrc-arm64");
+        vm2.disk_path = disk.to_string_lossy().into_owned();
+        vm2.init_mode = "openrc".into();
+
+        let (_, args1, envs1) = build_uml_invocation(
+            &vm1,
+            &lib_dir.to_string_lossy(),
+            &dir.path().to_string_lossy(),
+            None,
+        )
+        .unwrap();
+        let (_, args2, envs2) = build_uml_invocation(
+            &vm2,
+            &lib_dir.to_string_lossy(),
+            &dir.path().to_string_lossy(),
+            None,
+        )
+        .unwrap();
+
+        let ubd1_1 = args1.iter().find(|a| a.starts_with("ubd1r=")).unwrap();
+        let ubd1_2 = args2.iter().find(|a| a.starts_with("ubd1r=")).unwrap();
+        assert_ne!(ubd1_1, ubd1_2);
+        assert!(ubd1_1.ends_with("uml_boot/vm-alpha/boot.img"));
+        assert!(ubd1_2.ends_with("uml_boot/vm_beta_2/boot.img"));
+
+        let tmp1 = envs1.iter().find(|(k, _)| k == "TMPDIR").unwrap().1.clone();
+        let tmp2 = envs2.iter().find(|(k, _)| k == "TMPDIR").unwrap().1.clone();
+        let home1 = envs1.iter().find(|(k, _)| k == "HOME").unwrap().1.clone();
+        let home2 = envs2.iter().find(|(k, _)| k == "HOME").unwrap().1.clone();
+        assert_ne!(tmp1, tmp2);
+        assert_ne!(home1, home2);
+        assert!(tmp1.ends_with("uml_tmp/vm-alpha"));
+        assert!(tmp2.ends_with("uml_tmp/vm_beta_2"));
+        assert!(home1.ends_with("uml_home/vm-alpha"));
+        assert!(home2.ends_with("uml_home/vm_beta_2"));
+    }
+
+    #[test]
+    fn unified_tabs_switch_between_local_and_vms_and_stop_individually() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_disk = dir.path().join("images").join("alpine-openrc-arm64.ext4");
+        std::fs::create_dir_all(base_disk.parent().unwrap()).unwrap();
+        write_test_ext4_image(&base_disk);
+
+        let rt = TerAppRuntime::init(
+            dir.path().to_path_buf(),
+            test_probe_input("/nonexistent"),
+            Some(base_disk.to_string_lossy().into_owned()),
+        );
+        let vm1 = rt
+            .create_vm("VM One", "alpine-openrc-arm64", BackendKind::DiagnosticShell, 1, 512, 64, true)
+            .unwrap();
+        let vm2 = rt
+            .create_vm("VM Two", "alpine-openrc-arm64", BackendKind::DiagnosticShell, 1, 512, 64, true)
+            .unwrap();
+
+        let _ = wait_for_text(&rt, "Cinux Android Terminal", 2000);
+        rt.write_input(b"echo LOCAL_TAG\r");
+        let _ = wait_for_text(&rt, "LOCAL_TAG", 2000);
+
+        let r1 = rt.start_vm(&vm1.id, BackendKind::DiagnosticShell);
+        assert!(r1.ok);
+        rt.write_input(b"probe\r");
+        let _ = wait_for_text(&rt, "[Backend Probe]", 2000);
+        let rev_vm1 = u64::from_le_bytes(rt.poll_snapshot(0).unwrap()[16..24].try_into().unwrap());
+
+        let r2 = rt.start_vm(&vm2.id, BackendKind::DiagnosticShell);
+        assert!(r2.ok);
+        rt.write_input(b"dtb-check\r");
+        let txt_vm2 = wait_for_text(&rt, "DTB OK", 2000);
+        assert!(txt_vm2.contains("DTB OK"));
+        let rev_vm2 = u64::from_le_bytes(rt.poll_snapshot(0).unwrap()[16..24].try_into().unwrap());
+        assert!(rev_vm2 > rev_vm1);
+
+        let tabs = rt.list_terminal_tabs();
+        assert_eq!(tabs.len(), 3, "expected #1 sh + VM1 + VM2, got {tabs:?}");
+        assert!(tabs.iter().any(|t| t.kind == "local" && !t.active));
+        assert!(tabs.iter().any(|t| t.key == format!("vm:{}", vm1.id) && t.running && !t.active));
+        assert!(tabs.iter().any(|t| t.key == format!("vm:{}", vm2.id) && t.running && t.active));
+
+        // Re-starting an already running VM must focus it instead of duplicating.
+        let r1_again = rt.start_vm(&vm1.id, BackendKind::DiagnosticShell);
+        assert!(r1_again.ok);
+        assert_eq!(rt.list_terminal_tabs().len(), 3);
+        let snap_after_focus = rt.poll_snapshot(rev_vm2).expect("focusing VM1 must bump revision");
+        let rev_focus = u64::from_le_bytes(snap_after_focus[16..24].try_into().unwrap());
+        assert!(rev_focus > rev_vm2);
+        let txt_vm1 = rt.visible_text();
+        assert!(txt_vm1.contains("[Backend Probe]"));
+        assert!(!txt_vm1.contains("DTB OK"));
+
+        // Switch back to local tab and verify isolation.
+        let local_key = tabs.iter().find(|t| t.kind == "local").unwrap().key.clone();
+        rt.select_terminal_tab(&local_key).unwrap();
+        let txt_local = rt.visible_text();
+        assert!(txt_local.contains("LOCAL_TAG"));
+        assert!(!txt_local.contains("DTB OK"));
+
+        // Stop VM1 only — VM2 and #1 sh must stay alive.
+        assert!(rt.stop_vm_by_id(&vm1.id));
+        let tabs_after_stop1 = rt.list_terminal_tabs();
+        assert_eq!(tabs_after_stop1.len(), 2);
+        assert!(tabs_after_stop1.iter().any(|t| t.key == format!("vm:{}", vm2.id) && t.running));
+        assert!(tabs_after_stop1.iter().any(|t| t.key == local_key && t.active));
+
+        // Stop all VMs — local shell stays alive.
+        rt.stop_all_vms();
+        let tabs_after_stop_all = rt.list_terminal_tabs();
+        assert_eq!(tabs_after_stop_all.len(), 1);
+        assert_eq!(tabs_after_stop_all[0].key, local_key);
     }
 
     #[test]
@@ -1301,7 +1570,7 @@ mod tests {
         )
         .unwrap();
         assert!(args.contains(&"init=/bin/bash".to_string()), "args={args:?}");
-        assert!(args.iter().any(|a| a.starts_with("ubd1r=") && a.ends_with("uml_boot/boot.img")));
+        assert!(args.iter().any(|a| a.starts_with("ubd1r=") && a.ends_with(&format!("uml_boot/{}/boot.img", updated.id))));
 
         let sd_script = generate_uml_boot_script(&updated, true, true, 80, 24);
         assert!(sd_script.contains("Storage=volatile"));
@@ -1458,7 +1727,7 @@ UUID=eeee-ffff /data ext4 defaults,nofail 0 2
         )
         .unwrap();
         assert!(args.contains(&"init=/bin/sh".to_string()), "args={args:?}");
-        assert!(args.iter().any(|a| a.starts_with("ubd1r=") && a.ends_with("uml_boot/boot.img")));
+        assert!(args.iter().any(|a| a.starts_with("ubd1r=") && a.ends_with("uml_boot/alp-orc/boot.img")));
 
         let script = generate_uml_boot_script(&vm, true, true, 80, 24);
         assert!(script.contains("rc_sys=\"uml\""));

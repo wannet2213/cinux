@@ -105,6 +105,23 @@ data class ClipboardEventInfo(
     val text: String
 )
 
+data class LocalSessionInfo(
+    val id: Int,
+    val title: String,
+    val running: Boolean,
+    val active: Boolean
+)
+
+data class TerminalTabInfo(
+    val key: String,
+    val kind: String,
+    val id: String,
+    val title: String,
+    val backend: String,
+    val running: Boolean,
+    val active: Boolean
+)
+
 class TerminalSnapshot(
     val cols: Int,
     val rows: Int,
@@ -279,6 +296,14 @@ object TerAppNative {
     external fun nativeWakeWaiter()
     external fun nativeSetSharedStorageDir(path: String)
     external fun nativeNotifyNetworkChanged()
+    external fun nativeListLocalSessionsJson(): String
+    external fun nativeNewLocalSession(): String
+    external fun nativeSelectLocalSession(sessionId: Int): String
+    external fun nativeCloseLocalSession(sessionId: Int): String
+    external fun nativeListTerminalTabsJson(): String
+    external fun nativeSelectTerminalTab(tabKey: String): String
+    external fun nativeStopVmById(vmId: String): String
+    external fun nativeStopAllVms(): String
     external fun nativeAvfPushOutput(bytes: ByteArray)
     external fun nativeAvfPollInput(): ByteArray?
 
@@ -406,8 +431,45 @@ object TerAppNative {
             rows = o.optInt("terminal_rows", 24)
         )
     }.getOrElse {
-        ActiveVmState("diag", "Recovery Shell", "diagnostic_shell", "stopped", it.message, 60, 24)
+        ActiveVmState("local:1", "Android Terminal", "diagnostic_shell", "stopped", it.message, 60, 24)
     }
+
+    fun parseLocalSessions(json: String): List<LocalSessionInfo> = runCatching {
+        val arr = JSONArray(json)
+        buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    LocalSessionInfo(
+                        id = o.optInt("id", i + 1),
+                        title = o.optString("title", "#${i + 1} sh"),
+                        running = o.optBoolean("running", false),
+                        active = o.optBoolean("active", false)
+                    )
+                )
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    fun parseTerminalTabs(json: String): List<TerminalTabInfo> = runCatching {
+        val arr = JSONArray(json)
+        buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    TerminalTabInfo(
+                        key = o.optString("key"),
+                        kind = o.optString("kind", "local"),
+                        id = o.optString("id"),
+                        title = o.optString("title"),
+                        backend = o.optString("backend", "diagnostic_shell"),
+                        running = o.optBoolean("running", false),
+                        active = o.optBoolean("active", false)
+                    )
+                )
+            }
+        }
+    }.getOrDefault(emptyList())
 
     fun parseClipboardEvent(json: String): ClipboardEventInfo? = runCatching {
         val o = JSONObject(json)

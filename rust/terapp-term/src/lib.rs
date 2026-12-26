@@ -89,6 +89,14 @@ impl TerminalEmulator {
         self.revision
     }
 
+    pub fn force_revision(&mut self, min_revision: u64) -> u64 {
+        self.revision = self.revision.max(min_revision).wrapping_add(1);
+        if self.revision == 0 {
+            self.revision = 1;
+        }
+        self.revision
+    }
+
     pub fn snapshot_bytes(&self) -> Vec<u8> {
         snapshot::encode_snapshot(self)
     }

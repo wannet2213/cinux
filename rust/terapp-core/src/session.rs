@@ -1,3 +1,6 @@
+use crate::backend::android_shell::{
+    refresh_home_storage_symlink, AndroidShellBackend, AndroidShellContext,
+};
 use crate::backend::avf::AvfBackend;
 use crate::backend::kvm::KvmBackend;
 use crate::backend::local_diag::{LocalDiagBackend, LocalDiagContext};
@@ -19,6 +22,7 @@ use crate::disk::{
 use crate::probe::{probe_device, DeviceProbe, ProbeInput};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -43,9 +47,78 @@ pub struct ActiveStateSnapshot {
     pub terminal_rows: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalSessionInfo {
+    pub id: u32,
+    pub title: String,
+    pub running: bool,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalTabInfo {
+    pub key: String,
+    pub kind: String,
+    pub id: String,
+    pub title: String,
+    pub backend: String,
+    pub running: bool,
+    pub active: bool,
+}
+
+const MAX_LOCAL_SESSIONS: usize = 8;
+const MAX_RUNNING_VMS: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ActiveTab {
+    Local(u32),
+    Vm(String),
+}
+
+enum PumpTarget {
+    Local(u32),
+    Vm(String),
+}
+
+struct LocalTerminalSession {
+    id: u32,
+    title: String,
+    term: Arc<Mutex<TerminalEmulator>>,
+    backend: Arc<Mutex<Box<dyn VmBackend>>>,
+}
+
+struct RunningVmSession {
+    vm_id: String,
+    vm_name: String,
+    backend_kind: BackendKind,
+    term: Arc<Mutex<TerminalEmulator>>,
+    backend: Arc<Mutex<Box<dyn VmBackend>>>,
+}
+
 enum InputCmd {
     UserBytes(Vec<u8>),
-    RawBytes(Vec<u8>),
+    RawBytesVm(String, Vec<u8>),
+    RawBytesLocal(u32, Vec<u8>),
+}
+
+fn cleanup_all_stale_uml_tmp(uml_tmp: &Path) {
+    let Ok(entries) = std::fs::read_dir(uml_tmp) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Ok(sub_entries) = std::fs::read_dir(&path) {
+                for sub in sub_entries.flatten() {
+                    if sub.file_name().to_string_lossy().starts_with("vm_file-") {
+                        let _ = std::fs::remove_file(sub.path());
+                    }
+                }
+            }
+        } else if entry.file_name().to_string_lossy().starts_with("vm_file-") {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 fn notify_term_signal(signal: &(Mutex<u64>, Condvar)) {
@@ -63,8 +136,12 @@ pub struct TerAppRuntime {
     term: Arc<Mutex<TerminalEmulator>>,
     term_signal: Arc<(Mutex<u64>, Condvar)>,
     tx_input: mpsc::Sender<InputCmd>,
-    backend: Arc<Mutex<Option<Box<dyn VmBackend>>>>,
-    active_vm: Arc<Mutex<Option<(String, String, BackendKind)>>>,
+    running_vms: Arc<Mutex<Vec<RunningVmSession>>>,
+    local_sessions: Arc<Mutex<Vec<LocalTerminalSession>>>,
+    active_tab: Arc<Mutex<Option<ActiveTab>>>,
+    next_local_id: AtomicU32,
+    view_rev: Arc<AtomicU64>,
+    last_size: Arc<Mutex<(usize, usize)>>,
     shared_storage_dir: Arc<Mutex<Option<PathBuf>>>,
 }
 
@@ -77,6 +154,7 @@ impl TerAppRuntime {
         let _ = std::fs::create_dir_all(data_dir.join("uml_home"));
         let _ = std::fs::create_dir_all(data_dir.join("uml_tmp"));
         crate::backend::cleanup_orphan_uml_processes();
+        cleanup_all_stale_uml_tmp(&data_dir.join("uml_tmp"));
 
         let images_dir = data_dir.join("images");
         let bundled_alpine_disk = images_dir.join("alpine-openrc-arm64.ext4");
@@ -148,34 +226,75 @@ impl TerAppRuntime {
 
         let term = Arc::new(Mutex::new(TerminalEmulator::new(60, 24)));
         let term_signal = Arc::new((Mutex::new(0u64), Condvar::new()));
-        let backend: Arc<Mutex<Option<Box<dyn VmBackend>>>> = Arc::new(Mutex::new(None));
+        let running_vms: Arc<Mutex<Vec<RunningVmSession>>> = Arc::new(Mutex::new(Vec::new()));
+        let local_sessions: Arc<Mutex<Vec<LocalTerminalSession>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let active_tab: Arc<Mutex<Option<ActiveTab>>> = Arc::new(Mutex::new(None));
         let (tx_input, rx_input) = mpsc::channel::<InputCmd>();
 
         {
-            let term_w = Arc::clone(&term);
             let signal_w = Arc::clone(&term_signal);
-            let backend_w = Arc::clone(&backend);
+            let running_vms_w = Arc::clone(&running_vms);
+            let local_sessions_w = Arc::clone(&local_sessions);
+            let active_tab_w = Arc::clone(&active_tab);
             let _ = std::thread::Builder::new()
                 .name("terapp-input-writer".into())
                 .spawn(move || {
                     while let Ok(cmd) = rx_input.recv() {
                         match cmd {
                             InputCmd::UserBytes(bytes) => {
-                                let scrolled =
-                                    term_w.lock().map(|mut t| t.reset_scroll()).unwrap_or(false);
-                                if scrolled {
-                                    notify_term_signal(&signal_w);
-                                }
-                                if let Ok(mut guard) = backend_w.lock() {
-                                    if let Some(b) = guard.as_mut() {
-                                        let _ = b.write_input(&bytes);
+                                let cur = active_tab_w.lock().ok().and_then(|g| g.clone());
+                                let target = match cur {
+                                    Some(ActiveTab::Vm(ref vm_id)) => {
+                                        running_vms_w.lock().ok().and_then(|list| {
+                                            list.iter()
+                                                .find(|v| &v.vm_id == vm_id)
+                                                .map(|v| (Arc::clone(&v.term), Arc::clone(&v.backend)))
+                                        })
+                                    }
+                                    Some(ActiveTab::Local(id)) => {
+                                        local_sessions_w.lock().ok().and_then(|list| {
+                                            list.iter()
+                                                .find(|s| s.id == id)
+                                                .map(|s| (Arc::clone(&s.term), Arc::clone(&s.backend)))
+                                        })
+                                    }
+                                    None => None,
+                                };
+                                if let Some((target_term, target_backend)) = target {
+                                    let scrolled = target_term
+                                        .lock()
+                                        .map(|mut t| t.reset_scroll())
+                                        .unwrap_or(false);
+                                    if scrolled {
+                                        notify_term_signal(&signal_w);
+                                    }
+                                    if let Ok(mut guard) = target_backend.lock() {
+                                        let _ = guard.write_input(&bytes);
                                     }
                                 }
                             }
-                            InputCmd::RawBytes(bytes) => {
-                                if let Ok(mut guard) = backend_w.lock() {
-                                    if let Some(b) = guard.as_mut() {
-                                        let _ = b.write_input(&bytes);
+                            InputCmd::RawBytesVm(vm_id, bytes) => {
+                                let vm_backend = running_vms_w.lock().ok().and_then(|list| {
+                                    list.iter()
+                                        .find(|v| v.vm_id == vm_id)
+                                        .map(|v| Arc::clone(&v.backend))
+                                });
+                                if let Some(b_arc) = vm_backend {
+                                    if let Ok(mut guard) = b_arc.lock() {
+                                        let _ = guard.write_input(&bytes);
+                                    }
+                                }
+                            }
+                            InputCmd::RawBytesLocal(id, bytes) => {
+                                let local_backend = local_sessions_w.lock().ok().and_then(|list| {
+                                    list.iter()
+                                        .find(|s| s.id == id)
+                                        .map(|s| Arc::clone(&s.backend))
+                                });
+                                if let Some(b_arc) = local_backend {
+                                    if let Ok(mut guard) = b_arc.lock() {
+                                        let _ = guard.write_input(&bytes);
                                     }
                                 }
                             }
@@ -192,13 +311,17 @@ impl TerAppRuntime {
             term,
             term_signal,
             tx_input,
-            backend,
-            active_vm: Arc::new(Mutex::new(None)),
+            running_vms,
+            local_sessions,
+            active_tab,
+            next_local_id: AtomicU32::new(1),
+            view_rev: Arc::new(AtomicU64::new(1)),
+            last_size: Arc::new(Mutex::new((60, 24))),
             shared_storage_dir: Arc::new(Mutex::new(None)),
         };
 
-        // Start recovery shell immediately so user lands in a live Rust terminal
-        let _ = runtime.start_diagnostic_shell();
+        // Start a real Termux-style local Android shell session immediately on launch.
+        let _ = runtime.new_local_session();
         runtime
     }
 
@@ -207,14 +330,21 @@ impl TerAppRuntime {
     }
 
     pub fn set_shared_storage_dir(&self, dir: Option<PathBuf>) {
+        let cleaned = dir.filter(|p| !p.as_os_str().is_empty());
         if let Ok(mut guard) = self.shared_storage_dir.lock() {
-            *guard = dir.filter(|p| !p.as_os_str().is_empty());
+            *guard = cleaned.clone();
         }
+        refresh_home_storage_symlink(&self.data_dir, cleaned.as_deref());
     }
 
     pub fn notify_network_changed(&self) {
-        if let Ok(mut guard) = self.backend.lock() {
-            if let Some(b) = guard.as_mut() {
+        let backends: Vec<Arc<Mutex<Box<dyn VmBackend>>>> = self
+            .running_vms
+            .lock()
+            .map(|list| list.iter().map(|v| Arc::clone(&v.backend)).collect())
+            .unwrap_or_default();
+        for b_arc in backends {
+            if let Ok(mut b) = b_arc.lock() {
                 b.notify_network_changed();
             }
         }
@@ -226,15 +356,14 @@ impl TerAppRuntime {
         port_forwards: &str,
         lan_expose: bool,
     ) {
-        let is_active = self
-            .active_vm
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|(id, _, _)| id == vm_id))
-            .unwrap_or(false);
-        if !is_active {
+        let vm_backend = self.running_vms.lock().ok().and_then(|list| {
+            list.iter()
+                .find(|v| v.vm_id == vm_id)
+                .map(|v| Arc::clone(&v.backend))
+        });
+        let Some(b_arc) = vm_backend else {
             return;
-        }
+        };
         let targets = expand_port_forward_entries(port_forwards)
             .into_iter()
             .map(|(host_port, target_ip, target_port)| crate::backend::uml_net::ForwardTarget {
@@ -243,11 +372,9 @@ impl TerAppRuntime {
                 target_port,
             })
             .collect();
-        if let Ok(mut guard) = self.backend.lock() {
-            if let Some(b) = guard.as_mut() {
-                b.update_port_forwards(targets, lan_expose);
-            }
-        }
+        if let Ok(mut b) = b_arc.lock() {
+            b.update_port_forwards(targets, lan_expose);
+        };
     }
 
     pub fn distro_catalog(&self) -> Vec<DistroCatalogEntry> {
@@ -434,16 +561,7 @@ impl TerAppRuntime {
     }
 
     pub fn delete_vm(&self, vm_id: &str) -> Result<(), String> {
-        let is_active = self
-            .active_vm
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|(id, _, _)| id == vm_id)
-            .unwrap_or(false);
-        if is_active {
-            self.stop_vm();
-        }
+        let _ = self.stop_vm_by_id(vm_id);
         let mut guard = self.vms.lock().unwrap();
         if let Some(pos) = guard.iter().position(|v| v.id == vm_id) {
             let removed = guard.remove(pos);
@@ -649,21 +767,21 @@ impl TerAppRuntime {
     }
 
     pub fn resize_vm_disk(&self, vm_id: &str, new_size_mb: u64) -> Result<VmProfile, String> {
-        let is_running = {
-            let active_match = self
-                .active_vm
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|(id, _, _)| id == vm_id);
-            let backend_running = self
-                .backend
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|b| b.state() == VmState::Running);
-            active_match && backend_running
-        };
+        let is_running = self
+            .running_vms
+            .lock()
+            .ok()
+            .and_then(|list| {
+                list.iter()
+                    .find(|v| v.vm_id == vm_id)
+                    .map(|v| Arc::clone(&v.backend))
+            })
+            .is_some_and(|b_arc| {
+                b_arc
+                    .lock()
+                    .map(|b| b.state() == VmState::Running)
+                    .unwrap_or(false)
+            });
         if is_running {
             return Err("Hentikan VM terlebih dahulu sebelum mengubah ukuran disk.".into());
         }
@@ -895,6 +1013,55 @@ impl TerAppRuntime {
         self.probe.recommended_backend
     }
 
+    fn make_local_diag_backend(&self) -> Box<dyn VmBackend> {
+        let data_dir = self.data_dir.clone();
+        let vms_arc = Arc::clone(&self.vms);
+        let create_hook = Arc::new(move |name: &str| -> Result<VmProfile, String> {
+            let id = format!("vm-{}-{}", now_epoch(), vms_arc.lock().unwrap().len() + 1);
+            let disk_path = data_dir.join("disks").join(format!("{id}.raw"));
+            create_sparse_disk(&disk_path, 2048).map_err(|e| e.to_string())?;
+            let vm = VmProfile {
+                id,
+                name: name.to_owned(),
+                distro_id: "armbian-bookworm-minimal".into(),
+                backend: BackendKind::Auto,
+                vcpus: 2,
+                memory_mb: 1024,
+                disk_size_mb: 2048,
+                disk_path: disk_path.to_string_lossy().into_owned(),
+                kernel_path: None,
+                initrd_path: None,
+                cmdline: "console=ttyAMA0,115200 root=/dev/vda1 rw rootwait".into(),
+                net_enabled: true,
+                port_forwards: default_port_forwards(),
+                lan_expose: false,
+                hostname: default_hostname(),
+                guest_ip: default_guest_ip(),
+                gateway_ip: default_gateway_ip(),
+                dns_servers: default_dns_servers(),
+                mac_address: default_mac_address(),
+                isolate_host_loopback: false,
+                disk_readonly: false,
+                shared_folder_enabled: true,
+                auto_bootstrap: true,
+                init_mode: default_init_mode(),
+                extra_env: String::new(),
+                startup_cmd: String::new(),
+                created_at_epoch: now_epoch(),
+                status: "stopped".into(),
+            };
+            let mut guard = vms_arc.lock().unwrap();
+            guard.push(vm.clone());
+            VmProfile::save_all(&data_dir, &guard).map_err(|e| e.to_string())?;
+            Ok(vm)
+        });
+        Box::new(LocalDiagBackend::new(LocalDiagContext {
+            probe: self.probe.clone(),
+            vms: Arc::clone(&self.vms),
+            create_vm: create_hook,
+        }))
+    }
+
     fn make_backend(&self, kind: BackendKind) -> Box<dyn VmBackend> {
         match kind {
             BackendKind::Avf => Box::new(AvfBackend::new()),
@@ -908,61 +1075,78 @@ impl TerAppRuntime {
                 ))
             }
             BackendKind::QemuAarch64 => Box::new(QemuBackend::new(self.native_lib_dir.clone())),
-            BackendKind::Auto | BackendKind::DiagnosticShell => {
-                let data_dir = self.data_dir.clone();
-                let vms_arc = Arc::clone(&self.vms);
-                let create_hook = Arc::new(move |name: &str| -> Result<VmProfile, String> {
-                    let id = format!("vm-{}-{}", now_epoch(), vms_arc.lock().unwrap().len() + 1);
-                    let disk_path = data_dir.join("disks").join(format!("{id}.raw"));
-                    create_sparse_disk(&disk_path, 2048).map_err(|e| e.to_string())?;
-                    let vm = VmProfile {
-                        id,
-                        name: name.to_owned(),
-                        distro_id: "armbian-bookworm-minimal".into(),
-                        backend: BackendKind::Auto,
-                        vcpus: 2,
-                        memory_mb: 1024,
-                        disk_size_mb: 2048,
-                        disk_path: disk_path.to_string_lossy().into_owned(),
-                        kernel_path: None,
-                        initrd_path: None,
-                        cmdline: "console=ttyAMA0,115200 root=/dev/vda1 rw rootwait".into(),
-                        net_enabled: true,
-                        port_forwards: default_port_forwards(),
-                        lan_expose: false,
-                        hostname: default_hostname(),
-                        guest_ip: default_guest_ip(),
-                        gateway_ip: default_gateway_ip(),
-                        dns_servers: default_dns_servers(),
-                        mac_address: default_mac_address(),
-                        isolate_host_loopback: false,
-                        disk_readonly: false,
-                        shared_folder_enabled: true,
-                        auto_bootstrap: true,
-                        init_mode: default_init_mode(),
-                        extra_env: String::new(),
-                        startup_cmd: String::new(),
-                        created_at_epoch: now_epoch(),
-                        status: "stopped".into(),
-                    };
-                    let mut guard = vms_arc.lock().unwrap();
-                    guard.push(vm.clone());
-                    VmProfile::save_all(&data_dir, &guard).map_err(|e| e.to_string())?;
-                    Ok(vm)
-                });
-                Box::new(LocalDiagBackend::new(LocalDiagContext {
-                    probe: self.probe.clone(),
-                    vms: Arc::clone(&self.vms),
-                    create_vm: create_hook,
-                }))
-            }
+            BackendKind::Auto | BackendKind::DiagnosticShell => self.make_local_diag_backend(),
         }
     }
 
-    fn spawn_output_pump(&self, rx_out: mpsc::Receiver<Vec<u8>>) {
+    fn current_size(&self) -> (usize, usize) {
+        self.last_size.lock().map(|g| *g).unwrap_or((60, 24))
+    }
+
+    fn active_terminal_arc(&self) -> Arc<Mutex<TerminalEmulator>> {
+        let cur = self.active_tab.lock().ok().and_then(|g| g.clone());
+        match cur {
+            Some(ActiveTab::Vm(vm_id)) => {
+                if let Ok(list) = self.running_vms.lock() {
+                    if let Some(v) = list.iter().find(|v| v.vm_id == vm_id) {
+                        return Arc::clone(&v.term);
+                    }
+                }
+            }
+            Some(ActiveTab::Local(id)) => {
+                if let Ok(list) = self.local_sessions.lock() {
+                    if let Some(sess) = list.iter().find(|s| s.id == id) {
+                        return Arc::clone(&sess.term);
+                    }
+                }
+            }
+            None => {}
+        }
+        Arc::clone(&self.term)
+    }
+
+    fn bump_term_revision(&self, target: &Arc<Mutex<TerminalEmulator>>) {
+        let mut max_rev = self.view_rev.load(Ordering::Acquire);
+        if let Ok(t) = self.term.lock() {
+            max_rev = max_rev.max(t.revision());
+        }
+        let local_terms: Vec<Arc<Mutex<TerminalEmulator>>> = self
+            .local_sessions
+            .lock()
+            .map(|list| list.iter().map(|s| Arc::clone(&s.term)).collect())
+            .unwrap_or_default();
+        for lt in local_terms {
+            if let Ok(t) = lt.lock() {
+                max_rev = max_rev.max(t.revision());
+            }
+        }
+        let vm_terms: Vec<Arc<Mutex<TerminalEmulator>>> = self
+            .running_vms
+            .lock()
+            .map(|list| list.iter().map(|v| Arc::clone(&v.term)).collect())
+            .unwrap_or_default();
+        for vt in vm_terms {
+            if let Ok(t) = vt.lock() {
+                max_rev = max_rev.max(t.revision());
+            }
+        }
+        let next_min = max_rev.max(self.view_rev.load(Ordering::Acquire));
+        let updated = target
+            .lock()
+            .map(|mut t| t.force_revision(next_min))
+            .unwrap_or(next_min.wrapping_add(1));
+        self.view_rev.fetch_max(updated, Ordering::AcqRel);
+        notify_term_signal(&self.term_signal);
+    }
+
+    fn spawn_output_pump_for(
+        &self,
+        target_term: Arc<Mutex<TerminalEmulator>>,
+        target: PumpTarget,
+        rx_out: mpsc::Receiver<Vec<u8>>,
+    ) {
         const MAX_COALESCE_BYTES: usize = 128 * 1024;
         const MAX_SYNC_HOLD: Duration = Duration::from_millis(50);
-        let term = Arc::clone(&self.term);
         let signal = Arc::clone(&self.term_signal);
         let tx_input = self.tx_input.clone();
         let _ = std::thread::Builder::new()
@@ -1004,7 +1188,7 @@ impl TerAppRuntime {
                         }
                     };
 
-                    let (changed, sync_hold, replies) = if let Ok(mut t) = term.lock() {
+                    let (changed, sync_hold, replies) = if let Ok(mut t) = target_term.lock() {
                         let rev_before = t.revision();
                         let mut fed_bytes = first.len();
                         t.feed(&first);
@@ -1024,7 +1208,11 @@ impl TerAppRuntime {
                     };
 
                     for r in replies {
-                        let _ = tx_input.send(InputCmd::RawBytes(r));
+                        let cmd = match &target {
+                            PumpTarget::Local(id) => InputCmd::RawBytesLocal(*id, r),
+                            PumpTarget::Vm(vm_id) => InputCmd::RawBytesVm(vm_id.clone(), r),
+                        };
+                        let _ = tx_input.send(cmd);
                     }
 
                     if changed {
@@ -1050,15 +1238,10 @@ impl TerAppRuntime {
             });
     }
 
-    pub fn start_diagnostic_shell(&self) -> StartVmResponse {
-        self.stop_vm();
-        let (tx_out, rx_out) = mpsc::channel::<Vec<u8>>();
-        self.spawn_output_pump(rx_out);
-
-        let (cols, rows) = self.term.lock().unwrap().size();
-        let dummy = VmProfile {
-            id: "diag".into(),
-            name: "Recovery Shell".into(),
+    fn make_local_dummy_profile(id: u32) -> VmProfile {
+        VmProfile {
+            id: format!("local:{id}"),
+            name: "Android Terminal".into(),
             distro_id: "local".into(),
             backend: BackendKind::DiagnosticShell,
             vcpus: 1,
@@ -1085,20 +1268,288 @@ impl TerAppRuntime {
             startup_cmd: String::new(),
             created_at_epoch: now_epoch(),
             status: "running".into(),
+        }
+    }
+
+    pub fn list_local_sessions(&self) -> Vec<LocalSessionInfo> {
+        let cur = self.active_tab.lock().ok().and_then(|g| g.clone());
+        let Ok(list) = self.local_sessions.lock() else {
+            return Vec::new();
         };
-        let mut backend = self.make_backend(BackendKind::DiagnosticShell);
-        let _ = backend.start(&dummy, tx_out, cols, rows);
-        *self.backend.lock().unwrap() = Some(backend);
-        *self.active_vm.lock().unwrap() = Some((
-            "diag".into(),
-            "Recovery Shell".into(),
-            BackendKind::DiagnosticShell,
+        list.iter()
+            .map(|s| {
+                let running = s
+                    .backend
+                    .lock()
+                    .map(|b| b.state() == VmState::Running)
+                    .unwrap_or(false);
+                LocalSessionInfo {
+                    id: s.id,
+                    title: s.title.clone(),
+                    running,
+                    active: cur == Some(ActiveTab::Local(s.id)),
+                }
+            })
+            .collect()
+    }
+
+    pub fn list_terminal_tabs(&self) -> Vec<TerminalTabInfo> {
+        let cur = self.active_tab.lock().ok().and_then(|g| g.clone());
+        let mut out = Vec::new();
+        if let Ok(list) = self.local_sessions.lock() {
+            for s in list.iter() {
+                let running = s
+                    .backend
+                    .lock()
+                    .map(|b| b.state() == VmState::Running)
+                    .unwrap_or(false);
+                out.push(TerminalTabInfo {
+                    key: format!("local:{}", s.id),
+                    kind: "local".into(),
+                    id: s.id.to_string(),
+                    title: s.title.clone(),
+                    backend: BackendKind::DiagnosticShell.as_str().into(),
+                    running,
+                    active: cur == Some(ActiveTab::Local(s.id)),
+                });
+            }
+        }
+        if let Ok(list) = self.running_vms.lock() {
+            for v in list.iter() {
+                let running = v
+                    .backend
+                    .lock()
+                    .map(|b| b.state() == VmState::Running)
+                    .unwrap_or(false);
+                out.push(TerminalTabInfo {
+                    key: format!("vm:{}", v.vm_id),
+                    kind: "vm".into(),
+                    id: v.vm_id.clone(),
+                    title: v.vm_name.clone(),
+                    backend: v.backend_kind.as_str().into(),
+                    running,
+                    active: matches!(cur, Some(ActiveTab::Vm(ref id)) if id == &v.vm_id),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn select_terminal_tab(&self, key: &str) -> Result<TerminalTabInfo, String> {
+        if let Some(id_str) = key.strip_prefix("local:") {
+            let id = id_str
+                .parse::<u32>()
+                .map_err(|_| format!("ID sesi lokal tidak valid: '{key}'"))?;
+            let info = self.select_local_session(id)?;
+            return Ok(TerminalTabInfo {
+                key: format!("local:{}", info.id),
+                kind: "local".into(),
+                id: info.id.to_string(),
+                title: info.title,
+                backend: BackendKind::DiagnosticShell.as_str().into(),
+                running: info.running,
+                active: true,
+            });
+        }
+        if let Some(vm_id) = key.strip_prefix("vm:") {
+            let found = self.running_vms.lock().ok().and_then(|list| {
+                list.iter().find(|v| v.vm_id == vm_id).map(|v| {
+                    let running = v
+                        .backend
+                        .lock()
+                        .map(|b| b.state() == VmState::Running)
+                        .unwrap_or(false);
+                    (
+                        v.vm_name.clone(),
+                        v.backend_kind,
+                        running,
+                        Arc::clone(&v.term),
+                    )
+                })
+            });
+            let Some((vm_name, backend_kind, running, term_arc)) = found else {
+                return Err(format!("Tab VM '{vm_id}' tidak sedang berjalan."));
+            };
+            if let Ok(mut active) = self.active_tab.lock() {
+                *active = Some(ActiveTab::Vm(vm_id.to_owned()));
+            }
+            self.bump_term_revision(&term_arc);
+            return Ok(TerminalTabInfo {
+                key: format!("vm:{vm_id}"),
+                kind: "vm".into(),
+                id: vm_id.to_owned(),
+                title: vm_name,
+                backend: backend_kind.as_str().into(),
+                running,
+                active: true,
+            });
+        }
+        Err(format!("Key tab tidak valid: '{key}'"))
+    }
+
+    pub fn new_local_session(&self) -> Result<LocalSessionInfo, String> {
+        let count = self.local_sessions.lock().map(|l| l.len()).unwrap_or(0);
+        if count >= MAX_LOCAL_SESSIONS {
+            return Err(format!("Maksimal {MAX_LOCAL_SESSIONS} sesi terminal lokal."));
+        }
+        let id = self.next_local_id.fetch_add(1, Ordering::AcqRel);
+        let title = format!("#{id} sh");
+        let (cols, rows) = self.current_size();
+        let sess_term = Arc::new(Mutex::new(TerminalEmulator::new(cols, rows)));
+        let (tx_out, rx_out) = mpsc::channel::<Vec<u8>>();
+        self.spawn_output_pump_for(Arc::clone(&sess_term), PumpTarget::Local(id), rx_out);
+
+        let dummy = Self::make_local_dummy_profile(id);
+        let mut backend: Box<dyn VmBackend> = Box::new(AndroidShellBackend::new(
+            AndroidShellContext {
+                data_dir: self.data_dir.clone(),
+                native_lib_dir: self.native_lib_dir.clone(),
+                probe: self.probe.clone(),
+                vms: Arc::clone(&self.vms),
+                shared_storage_dir: Arc::clone(&self.shared_storage_dir),
+            },
         ));
+        if backend.start(&dummy, tx_out.clone(), cols, rows).is_err() {
+            let mut fallback = self.make_local_diag_backend();
+            let _ = fallback.start(&dummy, tx_out, cols, rows);
+            backend = fallback;
+        }
+        let running = backend.state() == VmState::Running;
+        let backend_arc = Arc::new(Mutex::new(backend));
+
+        if let Ok(mut list) = self.local_sessions.lock() {
+            list.push(LocalTerminalSession {
+                id,
+                title: title.clone(),
+                term: Arc::clone(&sess_term),
+                backend: backend_arc,
+            });
+        }
+        if let Ok(mut active) = self.active_tab.lock() {
+            *active = Some(ActiveTab::Local(id));
+        }
+        self.bump_term_revision(&sess_term);
+
+        Ok(LocalSessionInfo {
+            id,
+            title,
+            running,
+            active: true,
+        })
+    }
+
+    pub fn select_local_session(&self, id: u32) -> Result<LocalSessionInfo, String> {
+        let found = self.local_sessions.lock().ok().and_then(|list| {
+            list.iter().find(|s| s.id == id).map(|s| {
+                let running = s
+                    .backend
+                    .lock()
+                    .map(|b| b.state() == VmState::Running)
+                    .unwrap_or(false);
+                (s.title.clone(), running, Arc::clone(&s.term))
+            })
+        });
+        let Some((title, running, term_arc)) = found else {
+            return Err(format!("Sesi terminal #{id} tidak ditemukan."));
+        };
+        if let Ok(mut active) = self.active_tab.lock() {
+            *active = Some(ActiveTab::Local(id));
+        }
+        self.bump_term_revision(&term_arc);
+        Ok(LocalSessionInfo {
+            id,
+            title,
+            running,
+            active: true,
+        })
+    }
+
+    fn fallback_after_tab_removed(&self) {
+        let next_local = self
+            .local_sessions
+            .lock()
+            .ok()
+            .and_then(|list| list.last().map(|s| (s.id, Arc::clone(&s.term))));
+        if let Some((next_id, next_term)) = next_local {
+            if let Ok(mut active) = self.active_tab.lock() {
+                *active = Some(ActiveTab::Local(next_id));
+            }
+            self.bump_term_revision(&next_term);
+            return;
+        }
+        let next_vm = self
+            .running_vms
+            .lock()
+            .ok()
+            .and_then(|list| list.last().map(|v| (v.vm_id.clone(), Arc::clone(&v.term))));
+        if let Some((vm_id, vm_term)) = next_vm {
+            if let Ok(mut active) = self.active_tab.lock() {
+                *active = Some(ActiveTab::Vm(vm_id));
+            }
+            self.bump_term_revision(&vm_term);
+            return;
+        }
+        if let Ok(mut active) = self.active_tab.lock() {
+            *active = None;
+        }
+        let _ = self.new_local_session();
+    }
+
+    pub fn close_local_session(&self, id: u32) -> Result<(), String> {
+        let removed = {
+            let Ok(mut list) = self.local_sessions.lock() else {
+                return Err("Gagal mengunci daftar sesi.".into());
+            };
+            let Some(pos) = list.iter().position(|s| s.id == id) else {
+                return Err(format!("Sesi terminal #{id} tidak ditemukan."));
+            };
+            list.remove(pos)
+        };
+        if let Ok(mut b) = removed.backend.lock() {
+            b.stop();
+        }
+        let was_active = self
+            .active_tab
+            .lock()
+            .ok()
+            .map(|g| *g == Some(ActiveTab::Local(id)))
+            .unwrap_or(false);
+        let no_tabs_left = self.local_sessions.lock().map(|l| l.is_empty()).unwrap_or(true)
+            && self.running_vms.lock().map(|l| l.is_empty()).unwrap_or(true);
+        if was_active || no_tabs_left {
+            self.fallback_after_tab_removed();
+        }
+        Ok(())
+    }
+
+    pub fn start_diagnostic_shell(&self) -> StartVmResponse {
+        let existing = {
+            let cur = self.active_tab.lock().ok().and_then(|g| g.clone());
+            let preferred_id = match cur {
+                Some(ActiveTab::Local(id)) => Some(id),
+                _ => None,
+            };
+            self.local_sessions.lock().ok().and_then(|list| {
+                preferred_id
+                    .and_then(|id| list.iter().find(|s| s.id == id))
+                    .or_else(|| list.first())
+                    .map(|s| (s.id, Arc::clone(&s.term)))
+            })
+        };
+        let target_id = if let Some((id, term_arc)) = existing {
+            if let Ok(mut active) = self.active_tab.lock() {
+                *active = Some(ActiveTab::Local(id));
+            }
+            self.bump_term_revision(&term_arc);
+            id
+        } else {
+            self.new_local_session().map(|s| s.id).unwrap_or(1)
+        };
         StartVmResponse {
             ok: true,
-            vm_id: "diag".into(),
+            vm_id: format!("local:{target_id}"),
             active_backend: BackendKind::DiagnosticShell,
-            message: "Recovery shell aktif.".into(),
+            message: "Android Terminal aktif.".into(),
             avf_launch_spec: None,
         }
     }
@@ -1118,24 +1569,87 @@ impl TerAppRuntime {
             };
         };
 
+        // Never double-mount the same VM disk: focus it if running, else clear stale entry.
+        let existing_running = {
+            let mut list = self.running_vms.lock().unwrap();
+            if let Some(pos) = list.iter().position(|v| v.vm_id == vm_id) {
+                let is_alive = list[pos]
+                    .backend
+                    .lock()
+                    .map(|b| b.state() == VmState::Running)
+                    .unwrap_or(false);
+                if is_alive {
+                    Some((list[pos].backend_kind, Arc::clone(&list[pos].term)))
+                } else {
+                    let stale = list.remove(pos);
+                    drop(list);
+                    if let Ok(mut b) = stale.backend.lock() {
+                        b.stop();
+                    }
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((kind, term_arc)) = existing_running {
+            if let Ok(mut active) = self.active_tab.lock() {
+                *active = Some(ActiveTab::Vm(vm_id.to_owned()));
+            }
+            self.bump_term_revision(&term_arc);
+            return StartVmResponse {
+                ok: true,
+                vm_id: vm_id.to_owned(),
+                active_backend: kind,
+                message: "Beralih ke VM yang sudah berjalan.".into(),
+                avf_launch_spec: None,
+            };
+        }
+
+        let running_count = self.running_vms.lock().map(|l| l.len()).unwrap_or(0);
+        if running_count >= MAX_RUNNING_VMS {
+            return StartVmResponse {
+                ok: false,
+                vm_id: vm_id.into(),
+                active_backend: BackendKind::DiagnosticShell,
+                message: format!("Maksimal {MAX_RUNNING_VMS} VM berjalan bersamaan."),
+                avf_launch_spec: None,
+            };
+        }
+
         let chosen = if backend_override != BackendKind::Auto {
             backend_override
         } else {
             self.resolve_backend(profile.backend)
         };
 
-        self.stop_vm();
+        let (cols, rows) = self.current_size();
+        let vm_term = Arc::new(Mutex::new(TerminalEmulator::new(cols, rows)));
         let (tx_out, rx_out) = mpsc::channel::<Vec<u8>>();
-        self.spawn_output_pump(rx_out);
+        self.spawn_output_pump_for(
+            Arc::clone(&vm_term),
+            PumpTarget::Vm(profile.id.clone()),
+            rx_out,
+        );
 
-        let (cols, rows) = self.term.lock().unwrap().size();
         let mut backend = self.make_backend(chosen);
         match backend.start(&profile, tx_out, cols, rows) {
             Ok(()) => {
                 let avf_spec = backend.avf_launch_spec_json();
-                *self.backend.lock().unwrap() = Some(backend);
-                *self.active_vm.lock().unwrap() =
-                    Some((profile.id.clone(), profile.name.clone(), chosen));
+                let backend_arc = Arc::new(Mutex::new(backend));
+                if let Ok(mut list) = self.running_vms.lock() {
+                    list.push(RunningVmSession {
+                        vm_id: profile.id.clone(),
+                        vm_name: profile.name.clone(),
+                        backend_kind: chosen,
+                        term: Arc::clone(&vm_term),
+                        backend: backend_arc,
+                    });
+                }
+                if let Ok(mut active) = self.active_tab.lock() {
+                    *active = Some(ActiveTab::Vm(profile.id.clone()));
+                }
+                self.bump_term_revision(&vm_term);
                 StartVmResponse {
                     ok: true,
                     vm_id: profile.id,
@@ -1147,14 +1661,15 @@ impl TerAppRuntime {
             Err(e) => {
                 let err_msg = e.to_string();
                 let mut diag = self.start_diagnostic_shell();
-                if let Ok(mut t) = self.term.lock() {
+                let term_arc = self.active_terminal_arc();
+                if let Ok(mut t) = term_arc.lock() {
                     t.feed_str(&format!(
-                        "\r\n\x1b[1;33m[Fallback]\x1b[0m Backend {} gagal: {}\r\n\x1b[1;32mcinux\x1b[0m:\x1b[1;34m~$\x1b[0m ",
+                        "\r\n\x1b[1;33m[Fallback]\x1b[0m Backend {} gagal: {}\r\n",
                         chosen.display_name(),
                         err_msg
                     ));
                 }
-                notify_term_signal(&self.term_signal);
+                self.bump_term_revision(&term_arc);
                 diag.ok = false;
                 diag.message = err_msg;
                 diag
@@ -1162,31 +1677,129 @@ impl TerAppRuntime {
         }
     }
 
-    pub fn stop_vm(&self) {
-        if let Some(mut b) = self.backend.lock().unwrap().take() {
+    pub fn stop_vm_by_id(&self, vm_id: &str) -> bool {
+        let removed = {
+            let Ok(mut list) = self.running_vms.lock() else {
+                return false;
+            };
+            let Some(pos) = list.iter().position(|v| v.vm_id == vm_id) else {
+                return false;
+            };
+            list.remove(pos)
+        };
+        if let Ok(mut b) = removed.backend.lock() {
             b.stop();
         }
-        *self.active_vm.lock().unwrap() = None;
+        let was_active = self
+            .active_tab
+            .lock()
+            .ok()
+            .map(|g| matches!(g.as_ref(), Some(ActiveTab::Vm(id)) if id == vm_id))
+            .unwrap_or(false);
+        if was_active {
+            let next_vm = self
+                .running_vms
+                .lock()
+                .ok()
+                .and_then(|list| list.last().map(|v| (v.vm_id.clone(), Arc::clone(&v.term))));
+            if let Some((next_id, next_term)) = next_vm {
+                if let Ok(mut active) = self.active_tab.lock() {
+                    *active = Some(ActiveTab::Vm(next_id));
+                }
+                self.bump_term_revision(&next_term);
+            } else {
+                self.fallback_after_tab_removed();
+            }
+        }
+        true
+    }
+
+    pub fn stop_vm(&self) {
+        let cur = self.active_tab.lock().ok().and_then(|g| g.clone());
+        match cur {
+            Some(ActiveTab::Vm(vm_id)) => {
+                let _ = self.stop_vm_by_id(&vm_id);
+            }
+            _ => {
+                self.stop_all_vms();
+            }
+        }
+    }
+
+    pub fn stop_all_vms(&self) {
+        let drained: Vec<RunningVmSession> = self
+            .running_vms
+            .lock()
+            .map(|mut list| list.drain(..).collect())
+            .unwrap_or_default();
+        for vm in drained {
+            if let Ok(mut b) = vm.backend.lock() {
+                b.stop();
+            }
+        }
+        let was_vm_active = self
+            .active_tab
+            .lock()
+            .ok()
+            .map(|g| matches!(g.as_ref(), Some(ActiveTab::Vm(_))))
+            .unwrap_or(false);
+        if was_vm_active {
+            self.fallback_after_tab_removed();
+        }
     }
 
     pub fn active_state(&self) -> ActiveStateSnapshot {
-        let (vm_id, vm_name, backend) = match self.active_vm.lock().unwrap().clone() {
-            Some((id, name, kind)) => (Some(id), Some(name), kind),
-            None => (None, None, BackendKind::DiagnosticShell),
-        };
-        let state = self
-            .backend
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|b| b.state())
-            .unwrap_or(VmState::Stopped);
-        let (terminal_cols, terminal_rows) = self.term.lock().unwrap().size();
+        let cur = self.active_tab.lock().ok().and_then(|g| g.clone());
+        let (terminal_cols, terminal_rows) = self.active_terminal_arc().lock().unwrap().size();
+        match cur {
+            Some(ActiveTab::Vm(vm_id)) => {
+                if let Some((name, kind, state)) = self.running_vms.lock().ok().and_then(|list| {
+                    list.iter().find(|v| v.vm_id == vm_id).map(|v| {
+                        let st = v
+                            .backend
+                            .lock()
+                            .map(|b| b.state())
+                            .unwrap_or(VmState::Stopped);
+                        (v.vm_name.clone(), v.backend_kind, st)
+                    })
+                }) {
+                    return ActiveStateSnapshot {
+                        vm_id: Some(vm_id),
+                        vm_name: Some(name),
+                        backend: kind,
+                        state,
+                        terminal_cols,
+                        terminal_rows,
+                    };
+                }
+            }
+            Some(ActiveTab::Local(id)) => {
+                let state = self
+                    .local_sessions
+                    .lock()
+                    .ok()
+                    .and_then(|list| {
+                        list.iter()
+                            .find(|s| s.id == id)
+                            .and_then(|s| s.backend.lock().ok().map(|b| b.state()))
+                    })
+                    .unwrap_or(VmState::Stopped);
+                return ActiveStateSnapshot {
+                    vm_id: Some(format!("local:{id}")),
+                    vm_name: Some("Android Terminal".into()),
+                    backend: BackendKind::DiagnosticShell,
+                    state,
+                    terminal_cols,
+                    terminal_rows,
+                };
+            }
+            None => {}
+        }
         ActiveStateSnapshot {
-            vm_id,
-            vm_name,
-            backend,
-            state,
+            vm_id: None,
+            vm_name: Some("Android Terminal".into()),
+            backend: BackendKind::DiagnosticShell,
+            state: VmState::Stopped,
             terminal_cols,
             terminal_rows,
         }
@@ -1197,24 +1810,56 @@ impl TerAppRuntime {
     }
 
     pub fn resize_terminal(&self, cols: usize, rows: usize) {
-        let changed = self
+        if let Ok(mut sz) = self.last_size.lock() {
+            *sz = (cols, rows);
+        }
+        let mut changed = self
             .term
             .lock()
             .map(|mut t| t.resize(cols, rows))
             .unwrap_or(false);
-        if changed {
-            notify_term_signal(&self.term_signal);
-        }
-        if let Ok(mut guard) = self.backend.lock() {
-            if let Some(b) = guard.as_mut() {
+        let vm_items: Vec<(Arc<Mutex<TerminalEmulator>>, Arc<Mutex<Box<dyn VmBackend>>>)> = self
+            .running_vms
+            .lock()
+            .map(|list| {
+                list.iter()
+                    .map(|v| (Arc::clone(&v.term), Arc::clone(&v.backend)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (vt, vb) in vm_items {
+            if vt.lock().map(|mut t| t.resize(cols, rows)).unwrap_or(false) {
+                changed = true;
+            }
+            if let Ok(mut b) = vb.lock() {
                 b.resize(cols, rows);
             }
+        }
+        let locals: Vec<(Arc<Mutex<TerminalEmulator>>, Arc<Mutex<Box<dyn VmBackend>>>)> = self
+            .local_sessions
+            .lock()
+            .map(|list| {
+                list.iter()
+                    .map(|s| (Arc::clone(&s.term), Arc::clone(&s.backend)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (lt, lb) in locals {
+            if lt.lock().map(|mut t| t.resize(cols, rows)).unwrap_or(false) {
+                changed = true;
+            }
+            if let Ok(mut b) = lb.lock() {
+                b.resize(cols, rows);
+            }
+        }
+        if changed {
+            notify_term_signal(&self.term_signal);
         }
     }
 
     pub fn scroll_viewport(&self, delta_lines: isize) {
-        let changed = self
-            .term
+        let term_arc = self.active_terminal_arc();
+        let changed = term_arc
             .lock()
             .map(|mut t| t.scroll_viewport(delta_lines))
             .unwrap_or(false);
@@ -1224,7 +1869,8 @@ impl TerAppRuntime {
     }
 
     pub fn poll_snapshot(&self, last_revision: u64) -> Option<Vec<u8>> {
-        let t = self.term.lock().ok()?;
+        let term_arc = self.active_terminal_arc();
+        let t = term_arc.lock().ok()?;
         if t.revision() == last_revision {
             return None;
         }
@@ -1232,7 +1878,8 @@ impl TerAppRuntime {
     }
 
     pub fn wait_for_update(&self, last_revision: u64, timeout_ms: u64) -> bool {
-        if let Ok(t) = self.term.lock() {
+        let term_arc = self.active_terminal_arc();
+        if let Ok(t) = term_arc.lock() {
             if t.revision() != last_revision || t.has_clipboard_event() {
                 return true;
             }
@@ -1242,8 +1889,8 @@ impl TerAppRuntime {
             return false;
         };
         let seq = *guard;
-        // Re-check term under signal lock (strict order: term_signal -> term) to prevent lost wakeups.
-        if let Ok(t) = self.term.lock() {
+        // Re-check active term under signal lock (strict order: term_signal -> term) to prevent lost wakeups.
+        if let Ok(t) = term_arc.lock() {
             if t.revision() != last_revision || t.has_clipboard_event() {
                 return true;
             }
@@ -1259,17 +1906,33 @@ impl TerAppRuntime {
         notify_term_signal(&self.term_signal);
     }
 
+    fn active_or_first_avf_backend(&self) -> Option<Arc<Mutex<Box<dyn VmBackend>>>> {
+        let cur = self.active_tab.lock().ok().and_then(|g| g.clone());
+        let list = self.running_vms.lock().ok()?;
+        if let Some(ActiveTab::Vm(vm_id)) = cur {
+            if let Some(v) = list
+                .iter()
+                .find(|v| v.vm_id == vm_id && v.backend_kind == BackendKind::Avf)
+            {
+                return Some(Arc::clone(&v.backend));
+            }
+        }
+        list.iter()
+            .find(|v| v.backend_kind == BackendKind::Avf)
+            .map(|v| Arc::clone(&v.backend))
+    }
+
     pub fn avf_push_output(&self, bytes: &[u8]) {
-        if let Ok(mut guard) = self.backend.lock() {
-            if let Some(b) = guard.as_mut() {
+        if let Some(b_arc) = self.active_or_first_avf_backend() {
+            if let Ok(mut b) = b_arc.lock() {
                 b.push_avf_output(bytes);
             }
         }
     }
 
     pub fn avf_poll_input(&self) -> Option<Vec<u8>> {
-        let mut guard = self.backend.lock().ok()?;
-        let data = guard.as_mut()?.take_avf_input();
+        let b_arc = self.active_or_first_avf_backend()?;
+        let data = b_arc.lock().ok()?.take_avf_input();
         if data.is_empty() {
             None
         } else {
@@ -1278,12 +1941,24 @@ impl TerAppRuntime {
     }
 
     pub fn poll_clipboard_event(&self) -> Option<ClipboardEvent> {
-        self.term.lock().ok()?.take_clipboard_event()
+        self.active_terminal_arc()
+            .lock()
+            .ok()?
+            .take_clipboard_event()
     }
 
     pub fn respond_clipboard_read(&self, selection: &str, text: &str) {
         let bytes = TerminalEmulator::encode_osc52_response(selection, text);
-        let _ = self.tx_input.send(InputCmd::RawBytes(bytes));
+        let cur = self.active_tab.lock().ok().and_then(|g| g.clone());
+        match cur {
+            Some(ActiveTab::Vm(vm_id)) => {
+                let _ = self.tx_input.send(InputCmd::RawBytesVm(vm_id, bytes));
+            }
+            Some(ActiveTab::Local(id)) => {
+                let _ = self.tx_input.send(InputCmd::RawBytesLocal(id, bytes));
+            }
+            None => {}
+        }
     }
 
     pub fn extract_viewport_text(
@@ -1293,14 +1968,14 @@ impl TerAppRuntime {
         end_row: usize,
         end_col: usize,
     ) -> String {
-        self.term
+        self.active_terminal_arc()
             .lock()
             .map(|t| t.extract_viewport_text(start_row, start_col, end_row, end_col))
             .unwrap_or_default()
     }
 
     pub fn visible_text(&self) -> String {
-        self.term.lock().unwrap().visible_text()
+        self.active_terminal_arc().lock().unwrap().visible_text()
     }
 }
 

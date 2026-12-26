@@ -31,7 +31,7 @@ impl BackendKind {
             BackendKind::KvmRustVmm => "Rust KVM VMM",
             BackendKind::UmlArm64 => "UML ARM64",
             BackendKind::QemuAarch64 => "QEMU aarch64 TCG",
-            BackendKind::DiagnosticShell => "Cinux Recovery Shell",
+            BackendKind::DiagnosticShell => "Android Terminal",
         }
     }
 

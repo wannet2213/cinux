@@ -54,6 +54,7 @@ import com.cinux.linux.bridge.ActiveVmState
 import com.cinux.linux.bridge.AvfBackendBridge
 import com.cinux.linux.bridge.DeviceProbeInfo
 import com.cinux.linux.bridge.DistroEntry
+import com.cinux.linux.bridge.TerminalTabInfo
 import com.cinux.linux.bridge.TerAppNative
 import com.cinux.linux.bridge.VmProfileInfo
 import com.cinux.linux.service.VmForegroundService
@@ -84,9 +85,10 @@ fun TerAppRoot(autostartVmId: String? = null) {
     var vms by remember { mutableStateOf<List<VmProfileInfo>>(emptyList()) }
     var activeState by remember {
         mutableStateOf(
-            ActiveVmState("diag", "Recovery Shell", "diagnostic_shell", "running", null, 60, 24)
+            ActiveVmState("local:1", "Android Terminal", "diagnostic_shell", "running", null, 60, 24)
         )
     }
+    var terminalTabs by remember { mutableStateOf<List<TerminalTabInfo>>(emptyList()) }
     var downloadState by remember { mutableStateOf(DownloadProgressState()) }
     var nativeReady by remember { mutableStateOf(false) }
     var pendingStorageGrant by remember { mutableStateOf(false) }
@@ -109,6 +111,7 @@ fun TerAppRoot(autostartVmId: String? = null) {
             vms = TerAppNative.parseVms(TerAppNative.nativeListVmsJson())
             catalog = TerAppNative.parseCatalog(TerAppNative.nativeDistroCatalogJson())
             activeState = TerAppNative.parseActiveState(TerAppNative.nativeActiveStateJson())
+            terminalTabs = TerAppNative.parseTerminalTabs(TerAppNative.nativeListTerminalTabsJson())
         }.onFailure { err ->
             Log.w(TAG, "reloadLists failed: ${err.message}")
         }
@@ -273,6 +276,16 @@ fun TerAppRoot(autostartVmId: String? = null) {
             .onFailure { err -> Log.w(TAG, "VmForegroundService.stop failed: ${err.message}") }
     }
 
+    fun syncForegroundServiceForRunningVms(tabs: List<TerminalTabInfo>) {
+        val runningVms = tabs.filter { it.kind == "vm" && it.running }
+        if (runningVms.isEmpty()) {
+            safeStopService()
+        } else {
+            val label = if (runningVms.size == 1) runningVms[0].title else "${runningVms.size} VM Linux aktif"
+            safeStartService(label)
+        }
+    }
+
     fun startVmProfile(vmId: String, vmName: String) {
         val res = runCatching {
             TerAppNative.parseStartResult(TerAppNative.nativeStartVm(vmId, "auto"))
@@ -283,16 +296,14 @@ fun TerAppRoot(autostartVmId: String? = null) {
         }
         Log.i(TAG, "startVm($vmId) -> ok=${res.ok} backend=${res.activeBackend} msg=${res.message}")
         if (res.activeBackend == "avf" && res.avfLaunchSpec != null) {
-            safeStartService(vmName)
             scope.launch(Dispatchers.IO) {
                 AvfBackendBridge.launchFromSpec(context, res.avfLaunchSpec)
             }
-        } else if (res.ok && res.vmId != "diag") {
-            safeStartService(vmName)
         } else if (!res.ok) {
             Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
         }
         reloadLists()
+        syncForegroundServiceForRunningVms(terminalTabs)
         tab = 0
     }
 
@@ -511,6 +522,33 @@ fun TerAppRoot(autostartVmId: String? = null) {
             0 -> TerminalScreen(
                 activeState = activeState,
                 activeVm = vms.firstOrNull { it.id == activeState.vmId },
+                terminalTabs = terminalTabs,
+                availableVms = vms,
+                onSelectTab = { key ->
+                    runCatching { TerAppNative.nativeSelectTerminalTab(key) }
+                    reloadLists()
+                },
+                onCloseTab = { tabItem ->
+                    if (tabItem.kind == "vm") {
+                        if (tabItem.backend == "avf") AvfBackendBridge.stop()
+                        runCatching { TerAppNative.nativeStopVmById(tabItem.id) }
+                    } else {
+                        runCatching { TerAppNative.nativeCloseLocalSession(tabItem.id.toIntOrNull() ?: 1) }
+                    }
+                    reloadLists()
+                    syncForegroundServiceForRunningVms(terminalTabs)
+                },
+                onNewLocalSession = {
+                    val raw = runCatching { TerAppNative.nativeNewLocalSession() }.getOrNull()
+                    val obj = raw?.let { runCatching { JSONObject(it) }.getOrNull() }
+                    if (obj?.optBoolean("ok", false) != true) {
+                        val err = obj?.optString("error")?.takeIf { it.isNotBlank() }
+                            ?: "Gagal membuat sesi terminal baru."
+                        Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                    }
+                    reloadLists()
+                },
+                onStartVm = { vm -> startVmProfile(vm.id, vm.name) },
                 onBootLinux = {
                     val readyDiskVm = vms.firstOrNull {
                         it.id != "alpine-uml-instant" && it.diskPath.isNotBlank() && File(it.diskPath).let { f -> f.exists() && f.length() >= 16L * 1024L * 1024L }
@@ -524,10 +562,15 @@ fun TerAppRoot(autostartVmId: String? = null) {
                     }
                 },
                 onStopVm = {
-                    AvfBackendBridge.stop()
-                    runCatching { TerAppNative.nativeStopVm() }
-                    safeStopService()
+                    val targetId = activeState.vmId
+                    if (activeState.backend == "avf") AvfBackendBridge.stop()
+                    if (!targetId.isNullOrBlank() && !targetId.startsWith("local:")) {
+                        runCatching { TerAppNative.nativeStopVmById(targetId) }
+                    } else {
+                        runCatching { TerAppNative.nativeStopAllVms() }
+                    }
                     reloadLists()
+                    syncForegroundServiceForRunningVms(terminalTabs)
                 },
                 onUpdatePortForwards = { vmId, portForwards, lanExpose ->
                     val raw = runCatching {
@@ -564,6 +607,7 @@ fun TerAppRoot(autostartVmId: String? = null) {
                 vms = vms,
                 catalog = catalog,
                 activeState = activeState,
+                runningVmIds = terminalTabs.filter { it.kind == "vm" && it.running }.map { it.id }.toSet(),
                 downloadState = downloadState,
                 storageState = storageState,
                 recommendedBackend = probe?.recommendedBackend ?: "uml_arm64",
@@ -629,19 +673,26 @@ fun TerAppRoot(autostartVmId: String? = null) {
                     }
                 },
                 onStartVm = { vm -> startVmProfile(vm.id, vm.name) },
-                onStopVm = {
-                    AvfBackendBridge.stop()
-                    runCatching { TerAppNative.nativeStopVm() }
-                    safeStopService()
+                onOpenVmTab = { vmId ->
+                    runCatching { TerAppNative.nativeSelectTerminalTab("vm:$vmId") }
                     reloadLists()
+                    tab = 0
+                },
+                onStopVm = { vmId ->
+                    if (terminalTabs.any { it.kind == "vm" && it.id == vmId && it.backend == "avf" }) {
+                        AvfBackendBridge.stop()
+                    }
+                    runCatching { TerAppNative.nativeStopVmById(vmId) }
+                    reloadLists()
+                    syncForegroundServiceForRunningVms(terminalTabs)
                 },
                 onDeleteVm = { vmId ->
-                    if (activeState.vmId == vmId) {
+                    if (terminalTabs.any { it.kind == "vm" && it.id == vmId && it.backend == "avf" }) {
                         AvfBackendBridge.stop()
-                        safeStopService()
                     }
                     TerAppNative.nativeDeleteVm(vmId)
                     reloadLists()
+                    syncForegroundServiceForRunningVms(terminalTabs)
                 },
                 onToggleNet = { vmId, enabled ->
                     TerAppNative.nativeSetVmNetworking(vmId, enabled)
