@@ -10,6 +10,9 @@ pub enum BackendKind {
     UmlArm64,
     QemuAarch64,
     DiagnosticShell,
+    RemoteSsh,
+    RemoteMosh,
+    RemoteTelnet,
 }
 
 impl BackendKind {
@@ -21,6 +24,9 @@ impl BackendKind {
             BackendKind::UmlArm64 => "uml_arm64",
             BackendKind::QemuAarch64 => "qemu_aarch64",
             BackendKind::DiagnosticShell => "diagnostic_shell",
+            BackendKind::RemoteSsh => "remote_ssh",
+            BackendKind::RemoteMosh => "remote_mosh",
+            BackendKind::RemoteTelnet => "remote_telnet",
         }
     }
 
@@ -32,6 +38,9 @@ impl BackendKind {
             BackendKind::UmlArm64 => "UML ARM64",
             BackendKind::QemuAarch64 => "QEMU aarch64 TCG",
             BackendKind::DiagnosticShell => "Android Terminal",
+            BackendKind::RemoteSsh => "SSH",
+            BackendKind::RemoteMosh => "Mosh",
+            BackendKind::RemoteTelnet => "Telnet",
         }
     }
 
@@ -42,6 +51,9 @@ impl BackendKind {
             "uml" | "uml_arm64" => BackendKind::UmlArm64,
             "qemu" | "qemu_aarch64" => BackendKind::QemuAarch64,
             "diag" | "diagnostic" | "diagnostic_shell" | "shell" => BackendKind::DiagnosticShell,
+            "ssh" | "remote_ssh" => BackendKind::RemoteSsh,
+            "mosh" | "remote_mosh" => BackendKind::RemoteMosh,
+            "telnet" | "remote_telnet" => BackendKind::RemoteTelnet,
             _ => BackendKind::Auto,
         }
     }

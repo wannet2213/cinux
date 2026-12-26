@@ -33,12 +33,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -83,6 +86,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.cinux.linux.bridge.ActiveVmState
+import com.cinux.linux.bridge.RemoteHostInfo
+import com.cinux.linux.bridge.SnippetInfo
 import com.cinux.linux.bridge.TerminalTabInfo
 import com.cinux.linux.bridge.TerAppNative
 import com.cinux.linux.bridge.TerminalSnapshot
@@ -127,10 +132,15 @@ fun TerminalScreen(
     activeVm: VmProfileInfo? = null,
     terminalTabs: List<TerminalTabInfo> = emptyList(),
     availableVms: List<VmProfileInfo> = emptyList(),
+    remoteHosts: List<RemoteHostInfo> = emptyList(),
+    snippets: List<SnippetInfo> = emptyList(),
     onSelectTab: (String) -> Unit = {},
     onCloseTab: (TerminalTabInfo) -> Unit = {},
     onNewLocalSession: () -> Unit = {},
     onStartVm: (VmProfileInfo) -> Unit = {},
+    onConnectRemoteHost: (RemoteHostInfo) -> Unit = {},
+    onOpenHostSftp: (RemoteHostInfo) -> Unit = {},
+    onRunSnippet: (SnippetInfo, String, List<String>) -> Unit = { _, _, _ -> },
     onBootLinux: () -> Unit,
     onStopVm: () -> Unit,
     onUpdatePortForwards: (vmId: String, portForwards: String, lanExpose: Boolean) -> String? = { _, _, _ -> null },
@@ -148,7 +158,9 @@ fun TerminalScreen(
     var selection by remember { mutableStateOf<TerminalSelection?>(null) }
     var showClipboardDialog by remember { mutableStateOf(false) }
     var showPortForwardDialog by remember { mutableStateOf(false) }
+    var showSnippetsDialog by remember { mutableStateOf(false) }
     var showTabBar by remember { mutableStateOf(true) }
+    var showHeaderMenu by remember { mutableStateOf(false) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
 
     fun copyCurrentSelection(): Boolean {
@@ -270,6 +282,15 @@ fun TerminalScreen(
     val isLocalTerminal = activeState.vmId == null ||
         activeState.vmId == "diag" ||
         activeState.vmId.startsWith("local:")
+    val isRemoteTerminal = activeState.vmId?.startsWith("remote:") == true
+    val activeTabInfo = remember(terminalTabs, activeState.vmId) {
+        terminalTabs.firstOrNull { it.active } ?: terminalTabs.firstOrNull { it.key == activeState.vmId }
+    }
+    val activeRemoteHost = remember(remoteHosts, activeTabInfo) {
+        if (activeTabInfo?.kind == "remote" && activeTabInfo.hostId != null) {
+            remoteHosts.firstOrNull { it.id == activeTabInfo.hostId }
+        } else null
+    }
 
     Column(modifier = modifier.fillMaxSize().background(TerAppColors.Background)) {
         // Fixed-height top bar swaps in-place between VM Header and Selection Action Bar
@@ -375,7 +396,11 @@ fun TerminalScreen(
                         ) {
                             Text(
                                 text = backendShortLabel(activeState.backend),
-                                color = TerAppColors.Cyan,
+                                color = when (activeState.backend) {
+                                    "remote_telnet" -> TerAppColors.Amber
+                                    "remote_mosh" -> TerAppColors.Emerald
+                                    else -> TerAppColors.Cyan
+                                },
                                 fontSize = 10.sp,
                                 fontFamily = MonoFont,
                                 fontWeight = FontWeight.Bold,
@@ -413,10 +438,54 @@ fun TerminalScreen(
                                     softWrap = false
                                 )
                             }
+                        } else if (isRemoteTerminal) {
+                            if (activeState.status != "running" && activeRemoteHost != null) {
+                                IconButton(
+                                    onClick = { onConnectRemoteHost(activeRemoteHost) },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Refresh,
+                                        contentDescription = "Reconnect SSH",
+                                        tint = TerAppColors.Emerald,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            } else {
+                                IconButton(
+                                    onClick = onStopVm,
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Stop,
+                                        contentDescription = "Putus SSH",
+                                        tint = TerAppColors.Error,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                            }
+                            if (activeRemoteHost != null && activeState.backend != "remote_telnet") {
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(TerAppColors.SurfaceElevated)
+                                        .border(1.dp, TerAppColors.Border, RoundedCornerShape(6.dp))
+                                        .clickable { onOpenHostSftp(activeRemoteHost) },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Default.FolderOpen,
+                                        contentDescription = "Buka SFTP",
+                                        tint = TerAppColors.Cyan,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
                         } else {
                             IconButton(
                                 onClick = onStopVm,
-                                modifier = Modifier.size(32.dp)
+                                modifier = Modifier.size(30.dp)
                             ) {
                                 Icon(
                                     Icons.Default.Stop,
@@ -428,7 +497,7 @@ fun TerminalScreen(
                             if (activeVm != null && activeVm.netEnabled) {
                                 Box(
                                     modifier = Modifier
-                                        .size(32.dp)
+                                        .size(30.dp)
                                         .clip(RoundedCornerShape(6.dp))
                                         .background(TerAppColors.SurfaceElevated)
                                         .border(1.dp, TerAppColors.Border, RoundedCornerShape(6.dp))
@@ -439,9 +508,27 @@ fun TerminalScreen(
                                         Icons.Default.SwapHoriz,
                                         contentDescription = "Alihkan IP:Port",
                                         tint = TerAppColors.Emerald,
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(17.dp)
                                     )
                                 }
+                            }
+                        }
+                        if (snippets.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(TerAppColors.SurfaceElevated)
+                                    .border(1.dp, TerAppColors.Border, RoundedCornerShape(6.dp))
+                                    .clickable { showSnippetsDialog = true },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Default.Code,
+                                    contentDescription = "Snippets",
+                                    tint = TerAppColors.Emerald,
+                                    modifier = Modifier.size(16.dp)
+                                )
                             }
                         }
                         Box(
@@ -483,54 +570,121 @@ fun TerminalScreen(
                                 )
                             }
                         }
-                        Box(
-                            modifier = Modifier
-                                .size(width = 26.dp, height = 32.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(TerAppColors.SurfaceElevated)
-                                .border(1.dp, TerAppColors.Border, RoundedCornerShape(6.dp))
-                                .clickable { canvasViewRef?.adjustFontSize(-1f) },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text("A-", color = TerAppColors.TextMuted, fontSize = 10.sp, fontFamily = MonoFont, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(width = 26.dp, height = 32.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(TerAppColors.SurfaceElevated)
-                                .border(1.dp, TerAppColors.Border, RoundedCornerShape(6.dp))
-                                .clickable { canvasViewRef?.adjustFontSize(1f) },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text("A+", color = TerAppColors.TextMuted, fontSize = 10.sp, fontFamily = MonoFont, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(TerAppColors.SurfaceElevated)
-                                .border(1.dp, TerAppColors.Border, RoundedCornerShape(6.dp))
-                                .clickable { showClipboardDialog = true },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                Icons.Default.ContentPaste,
-                                contentDescription = "Clipboard",
-                                tint = TerAppColors.Cyan,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                        IconButton(
-                            onClick = { canvasViewRef?.showKeyboard() },
-                            modifier = Modifier.size(32.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.Keyboard,
-                                contentDescription = "Keyboard",
-                                tint = TerAppColors.TextMuted,
-                                modifier = Modifier.size(19.dp)
-                            )
+                        Box {
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(
+                                        if (showHeaderMenu) TerAppColors.Cyan.copy(alpha = 0.14f)
+                                        else TerAppColors.SurfaceElevated
+                                    )
+                                    .border(
+                                        1.dp,
+                                        if (showHeaderMenu) TerAppColors.Cyan.copy(alpha = 0.55f)
+                                        else TerAppColors.Border,
+                                        RoundedCornerShape(6.dp)
+                                    )
+                                    .clickable { showHeaderMenu = true },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Default.Menu,
+                                    contentDescription = "Menu lainnya",
+                                    tint = if (showHeaderMenu) TerAppColors.Cyan else TerAppColors.TextPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showHeaderMenu,
+                                onDismissRequest = { showHeaderMenu = false },
+                                containerColor = TerAppColors.SurfaceElevated
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        "Ukuran Font",
+                                        color = TerAppColors.TextMuted,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(width = 34.dp, height = 30.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(TerAppColors.Surface)
+                                            .border(1.dp, TerAppColors.Border, RoundedCornerShape(6.dp))
+                                            .clickable { canvasViewRef?.adjustFontSize(-1f) },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text("A-", color = TerAppColors.TextPrimary, fontSize = 11.sp, fontFamily = MonoFont, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(width = 34.dp, height = 30.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(TerAppColors.Surface)
+                                            .border(1.dp, TerAppColors.Border, RoundedCornerShape(6.dp))
+                                            .clickable { canvasViewRef?.adjustFontSize(1f) },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text("A+", color = TerAppColors.TextPrimary, fontSize = 11.sp, fontFamily = MonoFont, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                                    }
+                                }
+                                HorizontalDivider(color = TerAppColors.Border)
+                                DropdownMenuItem(
+                                    text = { Text("Clipboard & Salin", color = TerAppColors.TextPrimary, fontSize = 13.sp) },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Default.ContentPaste,
+                                            contentDescription = null,
+                                            tint = TerAppColors.Cyan,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    onClick = {
+                                        showHeaderMenu = false
+                                        showClipboardDialog = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Pilih Teks", color = TerAppColors.TextPrimary, fontSize = 13.sp) },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Default.ContentCopy,
+                                            contentDescription = null,
+                                            tint = TerAppColors.Emerald,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    onClick = {
+                                        showHeaderMenu = false
+                                        canvasViewRef?.startDefaultSelection()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Tampilkan Keyboard", color = TerAppColors.TextPrimary, fontSize = 13.sp) },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Default.Keyboard,
+                                            contentDescription = null,
+                                            tint = TerAppColors.TextMuted,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    onClick = {
+                                        showHeaderMenu = false
+                                        canvasViewRef?.showKeyboard()
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -542,10 +696,12 @@ fun TerminalScreen(
             UnifiedTerminalTabBar(
                 tabs = terminalTabs,
                 availableVms = availableVms,
+                remoteHosts = remoteHosts,
                 onSelectTab = onSelectTab,
                 onCloseTab = onCloseTab,
                 onNewLocalSession = onNewLocalSession,
-                onStartVm = onStartVm
+                onStartVm = onStartVm,
+                onConnectRemoteHost = onConnectRemoteHost
             )
             HorizontalDivider(color = TerAppColors.Border)
         }
@@ -674,6 +830,18 @@ fun TerminalScreen(
             },
             onOpenUrl = onOpenUrl,
             onStatus = { msg -> statusBanner = msg }
+        )
+    }
+
+    if (showSnippetsDialog) {
+        SnippetsQuickDialog(
+            snippets = snippets,
+            terminalTabs = terminalTabs,
+            onDismiss = { showSnippetsDialog = false },
+            onRunSnippet = { snippet, resolved, targets ->
+                onRunSnippet(snippet, resolved, targets)
+                statusBanner = "Snippet '${snippet.name}' dikirim"
+            }
         )
     }
 }
@@ -942,6 +1110,9 @@ private fun backendShortLabel(kind: String): String = when (kind) {
     "kvm_rust_vmm" -> "KVM"
     "uml_arm64" -> "UML"
     "qemu_aarch64" -> "QEMU"
+    "remote_ssh" -> "SSH"
+    "remote_mosh" -> "MOSH"
+    "remote_telnet" -> "TELNET"
     else -> "TERM"
 }
 
@@ -949,10 +1120,12 @@ private fun backendShortLabel(kind: String): String = when (kind) {
 private fun UnifiedTerminalTabBar(
     tabs: List<TerminalTabInfo>,
     availableVms: List<VmProfileInfo>,
+    remoteHosts: List<RemoteHostInfo>,
     onSelectTab: (String) -> Unit,
     onCloseTab: (TerminalTabInfo) -> Unit,
     onNewLocalSession: () -> Unit,
-    onStartVm: (VmProfileInfo) -> Unit
+    onStartVm: (VmProfileInfo) -> Unit,
+    onConnectRemoteHost: (RemoteHostInfo) -> Unit
 ) {
     var showAddMenu by remember { mutableStateOf(false) }
     val runningVmIds = remember(tabs) {
@@ -961,6 +1134,7 @@ private fun UnifiedTerminalTabBar(
     val stoppedVms = remember(availableVms, runningVmIds) {
         availableVms.filter { it.id !in runningVmIds }
     }
+    val sshHosts = remember(remoteHosts) { remoteHosts }
 
     Row(
         modifier = Modifier
@@ -980,7 +1154,13 @@ private fun UnifiedTerminalTabBar(
         ) {
             tabs.forEach { tabItem ->
                 val isVm = tabItem.kind == "vm"
-                val accent = if (isVm) TerAppColors.Emerald else TerAppColors.Cyan
+                val isRemote = tabItem.kind == "remote"
+                val accent = when {
+                    isVm -> TerAppColors.Emerald
+                    isRemote && tabItem.backend == "remote_telnet" -> TerAppColors.Amber
+                    isRemote && tabItem.backend == "remote_mosh" -> TerAppColors.Emerald
+                    else -> TerAppColors.Cyan
+                }
                 val bg = if (tabItem.active) accent.copy(alpha = 0.16f) else TerAppColors.SurfaceElevated
                 val borderColor = if (tabItem.active) accent else TerAppColors.Border
                 val dotColor = if (tabItem.running) TerAppColors.Emerald else TerAppColors.Amber
@@ -1000,9 +1180,14 @@ private fun UnifiedTerminalTabBar(
                             .clip(CircleShape)
                             .background(dotColor)
                     )
-                    if (isVm) {
+                    if (isVm || isRemote) {
                         Text(
-                            text = "VM",
+                            text = when {
+                                isVm -> "VM"
+                                tabItem.backend == "remote_mosh" -> "MOSH"
+                                tabItem.backend == "remote_telnet" -> "TLN"
+                                else -> "SSH"
+                            },
                             color = accent,
                             fontSize = 9.sp,
                             fontFamily = MonoFont,
@@ -1043,7 +1228,7 @@ private fun UnifiedTerminalTabBar(
                     .background(TerAppColors.SurfaceElevated)
                     .border(1.dp, TerAppColors.Border, RoundedCornerShape(6.dp))
                     .clickable {
-                        if (stoppedVms.isEmpty()) {
+                        if (stoppedVms.isEmpty() && sshHosts.isEmpty()) {
                             onNewLocalSession()
                         } else {
                             showAddMenu = true
@@ -1053,7 +1238,7 @@ private fun UnifiedTerminalTabBar(
             ) {
                 Icon(
                     imageVector = Icons.Default.Add,
-                    contentDescription = "Tambah tab atau jalankan VM",
+                    contentDescription = "Tambah tab, VM, atau SSH",
                     tint = TerAppColors.Emerald,
                     modifier = Modifier.size(15.dp)
                 )
@@ -1085,7 +1270,7 @@ private fun UnifiedTerminalTabBar(
                         DropdownMenuItem(
                             text = {
                                 Text(
-                                    "▶ ${vm.name}",
+                                    "▶ VM: ${vm.name}",
                                     color = TerAppColors.Emerald,
                                     fontSize = 12.sp,
                                     maxLines = 1,
@@ -1095,6 +1280,30 @@ private fun UnifiedTerminalTabBar(
                             onClick = {
                                 showAddMenu = false
                                 onStartVm(vm)
+                            }
+                        )
+                    }
+                }
+                if (sshHosts.isNotEmpty()) {
+                    HorizontalDivider(color = TerAppColors.Border)
+                    sshHosts.forEach { host ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    "${host.protocol.uppercase()}: ${host.name} (${host.host})",
+                                    color = when (host.protocol) {
+                                        "mosh" -> TerAppColors.Emerald
+                                        "telnet" -> TerAppColors.Amber
+                                        else -> TerAppColors.Cyan
+                                    },
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            onClick = {
+                                showAddMenu = false
+                                onConnectRemoteHost(host)
                             }
                         )
                     }

@@ -55,6 +55,7 @@ class VmForegroundService : Service() {
                 releaseWakeLock()
                 AvfBackendBridge.stop()
                 runCatching { TerAppNative.nativeStopAllVms() }
+                runCatching { TerAppNative.nativeDisconnectAllRemoteSessions() }
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -151,9 +152,9 @@ class VmForegroundService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val statusText = if (wakeLockEnabled) {
-            "VM Linux ARM64 aktif · WakeLock ON"
+            "Sesi VM / SSH aktif · WakeLock ON"
         } else {
-            "VM Linux ARM64 aktif · Hemat daya"
+            "Sesi VM / SSH aktif · Hemat daya"
         }
         val toggleLabel = if (wakeLockEnabled) "Lepas WakeLock" else "Tahan CPU"
         return NotificationCompat.Builder(this, CHANNEL_ID)

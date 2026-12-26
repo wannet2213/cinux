@@ -3,7 +3,10 @@ use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
 use jni::JNIEnv;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use terapp_core::{BackendKind, ProbeInput, TerAppRuntime};
+use terapp_core::{
+    BackendKind, HostKeyPolicy, ProbeInput, RemoteHostProfile, SnippetEntry, SshSecrets,
+    TerAppRuntime,
+};
 
 static RUNTIME: OnceLock<TerAppRuntime> = OnceLock::new();
 
@@ -709,6 +712,616 @@ pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeStopAllVms
         Some(rt) => {
             rt.stop_all_vms();
             serde_json::json!({ "ok": true }).to_string()
+        }
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSendBytesToTab(
+    mut env: JNIEnv,
+    _cls: JClass,
+    tab_key: JString,
+    bytes: JByteArray,
+) -> jstring {
+    let key = jstr(&mut env, tab_key);
+    let buf = env.convert_byte_array(bytes).unwrap_or_default();
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.send_bytes_to_tab(&key, &buf) {
+            Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+// --- Remote Hosts ---
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeListRemoteHostsJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = match RUNTIME.get() {
+        Some(rt) => serde_json::to_string(&rt.list_remote_hosts()).unwrap_or_else(|_| "[]".into()),
+        None => "[]".into(),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSaveRemoteHost(
+    mut env: JNIEnv,
+    _cls: JClass,
+    host_json: JString,
+) -> jstring {
+    let raw = jstr(&mut env, host_json);
+    let out = match RUNTIME.get() {
+        Some(rt) => match serde_json::from_str::<RemoteHostProfile>(&raw) {
+            Ok(profile) => match rt.save_remote_host(profile) {
+                Ok(saved) => serde_json::json!({ "ok": true, "host": saved }).to_string(),
+                Err(e) => err_json(&e),
+            },
+            Err(e) => err_json(&format!("Format data host tidak valid: {e}")),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeDeleteRemoteHost(
+    mut env: JNIEnv,
+    _cls: JClass,
+    host_id: JString,
+) -> jstring {
+    let id = jstr(&mut env, host_id);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.delete_remote_host(&id) {
+            Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+// --- SSH Keys ---
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeListSshKeysJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = match RUNTIME.get() {
+        Some(rt) => serde_json::to_string(&rt.list_ssh_keys()).unwrap_or_else(|_| "[]".into()),
+        None => "[]".into(),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeGenerateSshKey(
+    mut env: JNIEnv,
+    _cls: JClass,
+    name: JString,
+    algorithm: JString,
+    passphrase: JString,
+) -> jstring {
+    let name = jstr(&mut env, name);
+    let alg = jstr(&mut env, algorithm);
+    let pass = jstr(&mut env, passphrase);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.generate_ssh_key(&name, &alg, &pass) {
+            Ok((meta, pem)) => {
+                serde_json::json!({ "ok": true, "key": meta, "private_key_pem": pem.as_str() })
+                    .to_string()
+            }
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeImportSshKey(
+    mut env: JNIEnv,
+    _cls: JClass,
+    name: JString,
+    private_key_pem: JString,
+    passphrase: JString,
+) -> jstring {
+    let name = jstr(&mut env, name);
+    let pem = jstr(&mut env, private_key_pem);
+    let pass = jstr(&mut env, passphrase);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.import_ssh_key(&name, &pem, &pass) {
+            Ok((meta, norm_pem)) => {
+                serde_json::json!({ "ok": true, "key": meta, "private_key_pem": norm_pem.as_str() })
+                    .to_string()
+            }
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeDeleteSshKey(
+    mut env: JNIEnv,
+    _cls: JClass,
+    key_id: JString,
+) -> jstring {
+    let id = jstr(&mut env, key_id);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.delete_ssh_key(&id) {
+            Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeDeploySshPublicKey(
+    mut env: JNIEnv,
+    _cls: JClass,
+    host_id: JString,
+    password: JString,
+    private_key_pem: JString,
+    passphrase: JString,
+    host_key_policy: JString,
+    public_key_line: JString,
+) -> jstring {
+    let hid = jstr(&mut env, host_id);
+    let pw = jstr(&mut env, password);
+    let pem = jstr(&mut env, private_key_pem);
+    let pass = jstr(&mut env, passphrase);
+    let policy = HostKeyPolicy::from_str_lossy(&jstr(&mut env, host_key_policy));
+    let pubkey = jstr(&mut env, public_key_line);
+    let secrets = SshSecrets::from_raw(&pw, &pem, &pass);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.deploy_ssh_public_key(&hid, &secrets, policy, &pubkey) {
+            Ok(msg) => serde_json::json!({ "ok": true, "message": msg }).to_string(),
+            Err(e) => TerAppRuntime::ssh_connect_err_json(e).to_string(),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+// --- Known Hosts ---
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeListKnownHostsJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = match RUNTIME.get() {
+        Some(rt) => serde_json::to_string(&rt.list_known_hosts()).unwrap_or_else(|_| "[]".into()),
+        None => "[]".into(),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeTrustKnownHost(
+    mut env: JNIEnv,
+    _cls: JClass,
+    host_port: JString,
+    algorithm: JString,
+    fingerprint: JString,
+) -> jstring {
+    let hp = jstr(&mut env, host_port);
+    let alg = jstr(&mut env, algorithm);
+    let fp = jstr(&mut env, fingerprint);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.trust_known_host(&hp, &alg, &fp) {
+            Ok(entry) => serde_json::json!({ "ok": true, "entry": entry }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeDeleteKnownHost(
+    mut env: JNIEnv,
+    _cls: JClass,
+    host_port: JString,
+) -> jstring {
+    let hp = jstr(&mut env, host_port);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.delete_known_host(&hp) {
+            Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+// --- Snippets ---
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeListSnippetsJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = match RUNTIME.get() {
+        Some(rt) => serde_json::to_string(&rt.list_snippets()).unwrap_or_else(|_| "[]".into()),
+        None => "[]".into(),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSaveSnippet(
+    mut env: JNIEnv,
+    _cls: JClass,
+    snippet_json: JString,
+) -> jstring {
+    let raw = jstr(&mut env, snippet_json);
+    let out = match RUNTIME.get() {
+        Some(rt) => match serde_json::from_str::<SnippetEntry>(&raw) {
+            Ok(entry) => match rt.save_snippet(entry) {
+                Ok(saved) => serde_json::json!({ "ok": true, "snippet": saved }).to_string(),
+                Err(e) => err_json(&e),
+            },
+            Err(e) => err_json(&format!("Format snippet tidak valid: {e}")),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeDeleteSnippet(
+    mut env: JNIEnv,
+    _cls: JClass,
+    snippet_id: JString,
+) -> jstring {
+    let id = jstr(&mut env, snippet_id);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.delete_snippet(&id) {
+            Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+// --- Remote SSH Sessions ---
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeConnectRemoteHost(
+    mut env: JNIEnv,
+    _cls: JClass,
+    host_id: JString,
+    password: JString,
+    private_key_pem: JString,
+    passphrase: JString,
+    host_key_policy: JString,
+) -> jstring {
+    let hid = jstr(&mut env, host_id);
+    let pw = jstr(&mut env, password);
+    let pem = jstr(&mut env, private_key_pem);
+    let pass = jstr(&mut env, passphrase);
+    let policy = HostKeyPolicy::from_str_lossy(&jstr(&mut env, host_key_policy));
+    let secrets = SshSecrets::from_raw(&pw, &pem, &pass);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.connect_remote_host(&hid, &secrets, policy) {
+            Ok(tab) => serde_json::json!({ "ok": true, "tab": tab }).to_string(),
+            Err(e) => TerAppRuntime::ssh_connect_err_json(e).to_string(),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeDisconnectRemoteSession(
+    mut env: JNIEnv,
+    _cls: JClass,
+    session_id: JString,
+) -> jstring {
+    let sid = jstr(&mut env, session_id);
+    let out = match RUNTIME.get() {
+        Some(rt) => {
+            let ok = rt.disconnect_remote_session(&sid);
+            serde_json::json!({ "ok": ok }).to_string()
+        }
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeDisconnectAllRemoteSessions(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = match RUNTIME.get() {
+        Some(rt) => {
+            rt.disconnect_all_remote_sessions();
+            serde_json::json!({ "ok": true }).to_string()
+        }
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+// --- SFTP ---
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSftpConnect(
+    mut env: JNIEnv,
+    _cls: JClass,
+    host_id: JString,
+    password: JString,
+    private_key_pem: JString,
+    passphrase: JString,
+    host_key_policy: JString,
+) -> jstring {
+    let hid = jstr(&mut env, host_id);
+    let pw = jstr(&mut env, password);
+    let pem = jstr(&mut env, private_key_pem);
+    let pass = jstr(&mut env, passphrase);
+    let policy = HostKeyPolicy::from_str_lossy(&jstr(&mut env, host_key_policy));
+    let secrets = SshSecrets::from_raw(&pw, &pem, &pass);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.sftp_connect(&hid, &secrets, policy) {
+            Ok((session_id, cwd)) => {
+                serde_json::json!({ "ok": true, "session_id": session_id, "host_id": hid, "cwd": cwd })
+                    .to_string()
+            }
+            Err(e) => TerAppRuntime::ssh_connect_err_json(e).to_string(),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSftpDisconnect(
+    mut env: JNIEnv,
+    _cls: JClass,
+    session_id: JString,
+) -> jstring {
+    let sid = jstr(&mut env, session_id);
+    let out = match RUNTIME.get() {
+        Some(rt) => {
+            rt.sftp_disconnect(&sid);
+            serde_json::json!({ "ok": true }).to_string()
+        }
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSftpListDir(
+    mut env: JNIEnv,
+    _cls: JClass,
+    session_id: JString,
+    path: JString,
+) -> jstring {
+    let sid = jstr(&mut env, session_id);
+    let p = jstr(&mut env, path);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.sftp_list_dir(&sid, &p) {
+            Ok((cwd, entries)) => {
+                serde_json::json!({ "ok": true, "cwd": cwd, "entries": entries }).to_string()
+            }
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSftpMkdir(
+    mut env: JNIEnv,
+    _cls: JClass,
+    session_id: JString,
+    path: JString,
+) -> jstring {
+    let sid = jstr(&mut env, session_id);
+    let p = jstr(&mut env, path);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.sftp_mkdir(&sid, &p) {
+            Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSftpRename(
+    mut env: JNIEnv,
+    _cls: JClass,
+    session_id: JString,
+    old_path: JString,
+    new_path: JString,
+) -> jstring {
+    let sid = jstr(&mut env, session_id);
+    let old_p = jstr(&mut env, old_path);
+    let new_p = jstr(&mut env, new_path);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.sftp_rename(&sid, &old_p, &new_p) {
+            Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSftpDelete(
+    mut env: JNIEnv,
+    _cls: JClass,
+    session_id: JString,
+    path: JString,
+    is_dir: jboolean,
+) -> jstring {
+    let sid = jstr(&mut env, session_id);
+    let p = jstr(&mut env, path);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.sftp_delete(&sid, &p, is_dir != 0) {
+            Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSftpChmod(
+    mut env: JNIEnv,
+    _cls: JClass,
+    session_id: JString,
+    path: JString,
+    mode: jint,
+) -> jstring {
+    let sid = jstr(&mut env, session_id);
+    let p = jstr(&mut env, path);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.sftp_chmod(&sid, &p, mode.max(0) as u32) {
+            Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSftpReadText(
+    mut env: JNIEnv,
+    _cls: JClass,
+    session_id: JString,
+    path: JString,
+    max_bytes: jint,
+) -> jstring {
+    let sid = jstr(&mut env, session_id);
+    let p = jstr(&mut env, path);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.sftp_read_text(&sid, &p, max_bytes.max(1024) as usize) {
+            Ok(content) => serde_json::json!({ "ok": true, "content": content }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSftpWriteText(
+    mut env: JNIEnv,
+    _cls: JClass,
+    session_id: JString,
+    path: JString,
+    content: JString,
+) -> jstring {
+    let sid = jstr(&mut env, session_id);
+    let p = jstr(&mut env, path);
+    let body = jstr(&mut env, content);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.sftp_write_text(&sid, &p, &body) {
+            Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSftpStartUpload(
+    mut env: JNIEnv,
+    _cls: JClass,
+    session_id: JString,
+    local_path: JString,
+    remote_path: JString,
+) -> jstring {
+    let sid = jstr(&mut env, session_id);
+    let lp = jstr(&mut env, local_path);
+    let rp = jstr(&mut env, remote_path);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.sftp_start_upload(&sid, &lp, &rp) {
+            Ok(transfer_id) => {
+                serde_json::json!({ "ok": true, "transfer_id": transfer_id }).to_string()
+            }
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSftpStartDownload(
+    mut env: JNIEnv,
+    _cls: JClass,
+    session_id: JString,
+    remote_path: JString,
+    local_path: JString,
+) -> jstring {
+    let sid = jstr(&mut env, session_id);
+    let rp = jstr(&mut env, remote_path);
+    let lp = jstr(&mut env, local_path);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.sftp_start_download(&sid, &rp, &lp) {
+            Ok(transfer_id) => {
+                serde_json::json!({ "ok": true, "transfer_id": transfer_id }).to_string()
+            }
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSftpTransferStatus(
+    mut env: JNIEnv,
+    _cls: JClass,
+    transfer_id: JString,
+) -> jstring {
+    let tid = jstr(&mut env, transfer_id);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.sftp_transfer_status(&tid) {
+            Some(tx) => serde_json::json!({ "ok": true, "transfer": tx }).to_string(),
+            None => err_json("Transfer tidak ditemukan."),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSftpCancelTransfer(
+    mut env: JNIEnv,
+    _cls: JClass,
+    transfer_id: JString,
+) -> jstring {
+    let tid = jstr(&mut env, transfer_id);
+    let out = match RUNTIME.get() {
+        Some(rt) => {
+            let ok = rt.sftp_cancel_transfer(&tid);
+            serde_json::json!({ "ok": ok }).to_string()
         }
         None => err_json("runtime not initialized"),
     };

@@ -2,7 +2,11 @@ pub mod android_shell;
 pub mod avf;
 pub mod kvm;
 pub mod local_diag;
+pub mod mosh;
 pub mod qemu;
+pub mod sftp;
+pub mod ssh;
+pub mod telnet;
 pub mod uml;
 pub mod uml_net;
 

@@ -4,9 +4,19 @@ use crate::backend::android_shell::{
 use crate::backend::avf::AvfBackend;
 use crate::backend::kvm::KvmBackend;
 use crate::backend::local_diag::{LocalDiagBackend, LocalDiagContext};
+use crate::backend::mosh::{MoshBackend, MoshBootstrapError};
 use crate::backend::qemu::QemuBackend;
+use crate::backend::sftp::{SftpEntryInfo, SftpManager, SftpTransferSnapshot};
+use crate::backend::ssh::{
+    deploy_ssh_public_key as ssh_deploy_pubkey, HostKeyCheckOutcome, HostKeyPolicy, SshBackend,
+    SshConnectError,
+};
+use crate::backend::telnet::TelnetBackend;
 use crate::backend::uml::UmlBackend;
 use crate::backend::{VmBackend, VmState};
+use crate::remote::{
+    self, KnownHostEntry, RemoteHostProfile, SnippetEntry, SshKeyMeta, SshSecrets,
+};
 use crate::config::{
     builtin_distro_catalog, default_dns_servers, default_gateway_ip, default_guest_ip,
     default_hostname, default_init_mode, default_init_mode_for_distro, default_mac_address,
@@ -64,20 +74,25 @@ pub struct TerminalTabInfo {
     pub backend: String,
     pub running: bool,
     pub active: bool,
+    #[serde(default)]
+    pub host_id: Option<String>,
 }
 
 const MAX_LOCAL_SESSIONS: usize = 8;
 const MAX_RUNNING_VMS: usize = 4;
+const MAX_REMOTE_SESSIONS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActiveTab {
     Local(u32),
     Vm(String),
+    Remote(String),
 }
 
 enum PumpTarget {
     Local(u32),
     Vm(String),
+    Remote(String),
 }
 
 struct LocalTerminalSession {
@@ -95,10 +110,20 @@ struct RunningVmSession {
     backend: Arc<Mutex<Box<dyn VmBackend>>>,
 }
 
+struct RunningRemoteSession {
+    session_id: String,
+    host_id: String,
+    title: String,
+    backend_kind: BackendKind,
+    term: Arc<Mutex<TerminalEmulator>>,
+    backend: Arc<Mutex<Box<dyn VmBackend>>>,
+}
+
 enum InputCmd {
     UserBytes(Vec<u8>),
     RawBytesVm(String, Vec<u8>),
     RawBytesLocal(u32, Vec<u8>),
+    RawBytesRemote(String, Vec<u8>),
 }
 
 fn cleanup_all_stale_uml_tmp(uml_tmp: &Path) {
@@ -137,12 +162,15 @@ pub struct TerAppRuntime {
     term_signal: Arc<(Mutex<u64>, Condvar)>,
     tx_input: mpsc::Sender<InputCmd>,
     running_vms: Arc<Mutex<Vec<RunningVmSession>>>,
+    running_remotes: Arc<Mutex<Vec<RunningRemoteSession>>>,
     local_sessions: Arc<Mutex<Vec<LocalTerminalSession>>>,
     active_tab: Arc<Mutex<Option<ActiveTab>>>,
     next_local_id: AtomicU32,
     view_rev: Arc<AtomicU64>,
     last_size: Arc<Mutex<(usize, usize)>>,
     shared_storage_dir: Arc<Mutex<Option<PathBuf>>>,
+    tokio_rt: Arc<tokio::runtime::Runtime>,
+    sftp: Arc<SftpManager>,
 }
 
 impl TerAppRuntime {
@@ -224,9 +252,21 @@ impl TerAppRuntime {
             let _ = VmProfile::save_all(&data_dir, &loaded);
         }
 
+        let tokio_rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("cinux-async")
+                .enable_all()
+                .build()
+                .expect("failed to start tokio runtime"),
+        );
+        let sftp = Arc::new(SftpManager::new());
+
         let term = Arc::new(Mutex::new(TerminalEmulator::new(60, 24)));
         let term_signal = Arc::new((Mutex::new(0u64), Condvar::new()));
         let running_vms: Arc<Mutex<Vec<RunningVmSession>>> = Arc::new(Mutex::new(Vec::new()));
+        let running_remotes: Arc<Mutex<Vec<RunningRemoteSession>>> =
+            Arc::new(Mutex::new(Vec::new()));
         let local_sessions: Arc<Mutex<Vec<LocalTerminalSession>>> =
             Arc::new(Mutex::new(Vec::new()));
         let active_tab: Arc<Mutex<Option<ActiveTab>>> = Arc::new(Mutex::new(None));
@@ -235,6 +275,7 @@ impl TerAppRuntime {
         {
             let signal_w = Arc::clone(&term_signal);
             let running_vms_w = Arc::clone(&running_vms);
+            let running_remotes_w = Arc::clone(&running_remotes);
             let local_sessions_w = Arc::clone(&local_sessions);
             let active_tab_w = Arc::clone(&active_tab);
             let _ = std::thread::Builder::new()
@@ -257,6 +298,13 @@ impl TerAppRuntime {
                                             list.iter()
                                                 .find(|s| s.id == id)
                                                 .map(|s| (Arc::clone(&s.term), Arc::clone(&s.backend)))
+                                        })
+                                    }
+                                    Some(ActiveTab::Remote(ref sess_id)) => {
+                                        running_remotes_w.lock().ok().and_then(|list| {
+                                            list.iter()
+                                                .find(|r| &r.session_id == sess_id)
+                                                .map(|r| (Arc::clone(&r.term), Arc::clone(&r.backend)))
                                         })
                                     }
                                     None => None,
@@ -298,6 +346,18 @@ impl TerAppRuntime {
                                     }
                                 }
                             }
+                            InputCmd::RawBytesRemote(sess_id, bytes) => {
+                                let remote_backend = running_remotes_w.lock().ok().and_then(|list| {
+                                    list.iter()
+                                        .find(|r| r.session_id == sess_id)
+                                        .map(|r| Arc::clone(&r.backend))
+                                });
+                                if let Some(b_arc) = remote_backend {
+                                    if let Ok(mut guard) = b_arc.lock() {
+                                        let _ = guard.write_input(&bytes);
+                                    }
+                                }
+                            }
                         }
                     }
                 });
@@ -312,12 +372,15 @@ impl TerAppRuntime {
             term_signal,
             tx_input,
             running_vms,
+            running_remotes,
             local_sessions,
             active_tab,
             next_local_id: AtomicU32::new(1),
             view_rev: Arc::new(AtomicU64::new(1)),
             last_size: Arc::new(Mutex::new((60, 24))),
             shared_storage_dir: Arc::new(Mutex::new(None)),
+            tokio_rt,
+            sftp,
         };
 
         // Start a real Termux-style local Android shell session immediately on launch.
@@ -338,11 +401,14 @@ impl TerAppRuntime {
     }
 
     pub fn notify_network_changed(&self) {
-        let backends: Vec<Arc<Mutex<Box<dyn VmBackend>>>> = self
+        let mut backends: Vec<Arc<Mutex<Box<dyn VmBackend>>>> = self
             .running_vms
             .lock()
             .map(|list| list.iter().map(|v| Arc::clone(&v.backend)).collect())
             .unwrap_or_default();
+        if let Ok(list) = self.running_remotes.lock() {
+            backends.extend(list.iter().map(|r| Arc::clone(&r.backend)));
+        }
         for b_arc in backends {
             if let Ok(mut b) = b_arc.lock() {
                 b.notify_network_changed();
@@ -1075,7 +1141,11 @@ impl TerAppRuntime {
                 ))
             }
             BackendKind::QemuAarch64 => Box::new(QemuBackend::new(self.native_lib_dir.clone())),
-            BackendKind::Auto | BackendKind::DiagnosticShell => self.make_local_diag_backend(),
+            BackendKind::Auto
+            | BackendKind::DiagnosticShell
+            | BackendKind::RemoteSsh
+            | BackendKind::RemoteMosh
+            | BackendKind::RemoteTelnet => self.make_local_diag_backend(),
         }
     }
 
@@ -1097,6 +1167,13 @@ impl TerAppRuntime {
                 if let Ok(list) = self.local_sessions.lock() {
                     if let Some(sess) = list.iter().find(|s| s.id == id) {
                         return Arc::clone(&sess.term);
+                    }
+                }
+            }
+            Some(ActiveTab::Remote(sess_id)) => {
+                if let Ok(list) = self.running_remotes.lock() {
+                    if let Some(rem) = list.iter().find(|r| r.session_id == sess_id) {
+                        return Arc::clone(&rem.term);
                     }
                 }
             }
@@ -1127,6 +1204,16 @@ impl TerAppRuntime {
             .unwrap_or_default();
         for vt in vm_terms {
             if let Ok(t) = vt.lock() {
+                max_rev = max_rev.max(t.revision());
+            }
+        }
+        let remote_terms: Vec<Arc<Mutex<TerminalEmulator>>> = self
+            .running_remotes
+            .lock()
+            .map(|list| list.iter().map(|r| Arc::clone(&r.term)).collect())
+            .unwrap_or_default();
+        for rt in remote_terms {
+            if let Ok(t) = rt.lock() {
                 max_rev = max_rev.max(t.revision());
             }
         }
@@ -1211,6 +1298,9 @@ impl TerAppRuntime {
                         let cmd = match &target {
                             PumpTarget::Local(id) => InputCmd::RawBytesLocal(*id, r),
                             PumpTarget::Vm(vm_id) => InputCmd::RawBytesVm(vm_id.clone(), r),
+                            PumpTarget::Remote(sess_id) => {
+                                InputCmd::RawBytesRemote(sess_id.clone(), r)
+                            }
                         };
                         let _ = tx_input.send(cmd);
                     }
@@ -1311,6 +1401,7 @@ impl TerAppRuntime {
                     backend: BackendKind::DiagnosticShell.as_str().into(),
                     running,
                     active: cur == Some(ActiveTab::Local(s.id)),
+                    host_id: None,
                 });
             }
         }
@@ -1329,6 +1420,26 @@ impl TerAppRuntime {
                     backend: v.backend_kind.as_str().into(),
                     running,
                     active: matches!(cur, Some(ActiveTab::Vm(ref id)) if id == &v.vm_id),
+                    host_id: None,
+                });
+            }
+        }
+        if let Ok(list) = self.running_remotes.lock() {
+            for r in list.iter() {
+                let running = r
+                    .backend
+                    .lock()
+                    .map(|b| b.state() == VmState::Running)
+                    .unwrap_or(false);
+                out.push(TerminalTabInfo {
+                    key: format!("remote:{}", r.session_id),
+                    kind: "remote".into(),
+                    id: r.session_id.clone(),
+                    title: r.title.clone(),
+                    backend: r.backend_kind.as_str().into(),
+                    running,
+                    active: matches!(cur, Some(ActiveTab::Remote(ref id)) if id == &r.session_id),
+                    host_id: Some(r.host_id.clone()),
                 });
             }
         }
@@ -1349,6 +1460,7 @@ impl TerAppRuntime {
                 backend: BackendKind::DiagnosticShell.as_str().into(),
                 running: info.running,
                 active: true,
+                host_id: None,
             });
         }
         if let Some(vm_id) = key.strip_prefix("vm:") {
@@ -1382,6 +1494,42 @@ impl TerAppRuntime {
                 backend: backend_kind.as_str().into(),
                 running,
                 active: true,
+                host_id: None,
+            });
+        }
+        if let Some(sess_id) = key.strip_prefix("remote:") {
+            let found = self.running_remotes.lock().ok().and_then(|list| {
+                list.iter().find(|r| r.session_id == sess_id).map(|r| {
+                    let running = r
+                        .backend
+                        .lock()
+                        .map(|b| b.state() == VmState::Running)
+                        .unwrap_or(false);
+                    (
+                        r.host_id.clone(),
+                        r.title.clone(),
+                        r.backend_kind,
+                        running,
+                        Arc::clone(&r.term),
+                    )
+                })
+            });
+            let Some((host_id, title, backend_kind, running, term_arc)) = found else {
+                return Err(format!("Tab remote '{sess_id}' tidak ditemukan."));
+            };
+            if let Ok(mut active) = self.active_tab.lock() {
+                *active = Some(ActiveTab::Remote(sess_id.to_owned()));
+            }
+            self.bump_term_revision(&term_arc);
+            return Ok(TerminalTabInfo {
+                key: format!("remote:{sess_id}"),
+                kind: "remote".into(),
+                id: sess_id.to_owned(),
+                title,
+                backend: backend_kind.as_str().into(),
+                running,
+                active: true,
+                host_id: Some(host_id),
             });
         }
         Err(format!("Key tab tidak valid: '{key}'"))
@@ -1489,6 +1637,18 @@ impl TerAppRuntime {
             self.bump_term_revision(&vm_term);
             return;
         }
+        let next_remote = self
+            .running_remotes
+            .lock()
+            .ok()
+            .and_then(|list| list.last().map(|r| (r.session_id.clone(), Arc::clone(&r.term))));
+        if let Some((sess_id, rem_term)) = next_remote {
+            if let Ok(mut active) = self.active_tab.lock() {
+                *active = Some(ActiveTab::Remote(sess_id));
+            }
+            self.bump_term_revision(&rem_term);
+            return;
+        }
         if let Ok(mut active) = self.active_tab.lock() {
             *active = None;
         }
@@ -1515,7 +1675,8 @@ impl TerAppRuntime {
             .map(|g| *g == Some(ActiveTab::Local(id)))
             .unwrap_or(false);
         let no_tabs_left = self.local_sessions.lock().map(|l| l.is_empty()).unwrap_or(true)
-            && self.running_vms.lock().map(|l| l.is_empty()).unwrap_or(true);
+            && self.running_vms.lock().map(|l| l.is_empty()).unwrap_or(true)
+            && self.running_remotes.lock().map(|l| l.is_empty()).unwrap_or(true);
         if was_active || no_tabs_left {
             self.fallback_after_tab_removed();
         }
@@ -1720,6 +1881,9 @@ impl TerAppRuntime {
             Some(ActiveTab::Vm(vm_id)) => {
                 let _ = self.stop_vm_by_id(&vm_id);
             }
+            Some(ActiveTab::Remote(sess_id)) => {
+                let _ = self.disconnect_remote_session(&sess_id);
+            }
             _ => {
                 self.stop_all_vms();
             }
@@ -1793,6 +1957,27 @@ impl TerAppRuntime {
                     terminal_rows,
                 };
             }
+            Some(ActiveTab::Remote(sess_id)) => {
+                if let Some((title, kind, state)) = self.running_remotes.lock().ok().and_then(|list| {
+                    list.iter().find(|r| r.session_id == sess_id).map(|r| {
+                        let st = r
+                            .backend
+                            .lock()
+                            .map(|b| b.state())
+                            .unwrap_or(VmState::Stopped);
+                        (r.title.clone(), r.backend_kind, st)
+                    })
+                }) {
+                    return ActiveStateSnapshot {
+                        vm_id: Some(format!("remote:{sess_id}")),
+                        vm_name: Some(title),
+                        backend: kind,
+                        state,
+                        terminal_cols,
+                        terminal_rows,
+                    };
+                }
+            }
             None => {}
         }
         ActiveStateSnapshot {
@@ -1849,6 +2034,23 @@ impl TerAppRuntime {
                 changed = true;
             }
             if let Ok(mut b) = lb.lock() {
+                b.resize(cols, rows);
+            }
+        }
+        let remotes: Vec<(Arc<Mutex<TerminalEmulator>>, Arc<Mutex<Box<dyn VmBackend>>>)> = self
+            .running_remotes
+            .lock()
+            .map(|list| {
+                list.iter()
+                    .map(|r| (Arc::clone(&r.term), Arc::clone(&r.backend)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (rt, rb) in remotes {
+            if rt.lock().map(|mut t| t.resize(cols, rows)).unwrap_or(false) {
+                changed = true;
+            }
+            if let Ok(mut b) = rb.lock() {
                 b.resize(cols, rows);
             }
         }
@@ -1957,7 +2159,473 @@ impl TerAppRuntime {
             Some(ActiveTab::Local(id)) => {
                 let _ = self.tx_input.send(InputCmd::RawBytesLocal(id, bytes));
             }
+            Some(ActiveTab::Remote(sess_id)) => {
+                let _ = self.tx_input.send(InputCmd::RawBytesRemote(sess_id, bytes));
+            }
             None => {}
+        }
+    }
+
+    pub fn send_bytes_to_tab(&self, tab_key: &str, bytes: &[u8]) -> Result<(), String> {
+        if let Some(id_str) = tab_key.strip_prefix("local:") {
+            let id = id_str
+                .parse::<u32>()
+                .map_err(|_| format!("ID sesi lokal tidak valid: '{tab_key}'"))?;
+            self.tx_input
+                .send(InputCmd::RawBytesLocal(id, bytes.to_vec()))
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        if let Some(vm_id) = tab_key.strip_prefix("vm:") {
+            self.tx_input
+                .send(InputCmd::RawBytesVm(vm_id.to_owned(), bytes.to_vec()))
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        if let Some(sess_id) = tab_key.strip_prefix("remote:") {
+            self.tx_input
+                .send(InputCmd::RawBytesRemote(sess_id.to_owned(), bytes.to_vec()))
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        Err(format!("Key tab tidak dikenal: '{tab_key}'"))
+    }
+
+    // --- Remote Hosts, Keys, Known Hosts, Snippets ---
+
+    pub fn list_remote_hosts(&self) -> Vec<RemoteHostProfile> {
+        remote::load_hosts(&self.data_dir)
+    }
+
+    pub fn save_remote_host(
+        &self,
+        profile: RemoteHostProfile,
+    ) -> Result<RemoteHostProfile, String> {
+        remote::save_host(&self.data_dir, profile)
+    }
+
+    pub fn delete_remote_host(&self, host_id: &str) -> Result<(), String> {
+        remote::delete_host(&self.data_dir, host_id)
+    }
+
+    pub fn list_ssh_keys(&self) -> Vec<SshKeyMeta> {
+        remote::load_keys(&self.data_dir)
+    }
+
+    pub fn generate_ssh_key(
+        &self,
+        name: &str,
+        algorithm: &str,
+        passphrase: &str,
+    ) -> Result<(SshKeyMeta, zeroize::Zeroizing<String>), String> {
+        let (meta, pem) = remote::generate_ssh_key(name, algorithm, passphrase)?;
+        let saved = remote::save_key_meta(&self.data_dir, meta)?;
+        Ok((saved, pem))
+    }
+
+    pub fn import_ssh_key(
+        &self,
+        name: &str,
+        private_key_pem: &str,
+        passphrase: &str,
+    ) -> Result<(SshKeyMeta, zeroize::Zeroizing<String>), String> {
+        let (meta, pem) = remote::inspect_private_key(name, private_key_pem, passphrase)?;
+        let saved = remote::save_key_meta(&self.data_dir, meta)?;
+        Ok((saved, pem))
+    }
+
+    pub fn delete_ssh_key(&self, key_id: &str) -> Result<(), String> {
+        remote::delete_key_meta(&self.data_dir, key_id)
+    }
+
+    pub fn list_known_hosts(&self) -> Vec<KnownHostEntry> {
+        remote::list_known_hosts(&self.data_dir)
+    }
+
+    pub fn trust_known_host(
+        &self,
+        host_port: &str,
+        algorithm: &str,
+        fingerprint: &str,
+    ) -> Result<KnownHostEntry, String> {
+        remote::trust_known_host(&self.data_dir, host_port, algorithm, fingerprint)
+    }
+
+    pub fn delete_known_host(&self, host_port: &str) -> Result<(), String> {
+        remote::delete_known_host(&self.data_dir, host_port)
+    }
+
+    pub fn list_snippets(&self) -> Vec<SnippetEntry> {
+        remote::load_snippets(&self.data_dir)
+    }
+
+    pub fn save_snippet(&self, snippet: SnippetEntry) -> Result<SnippetEntry, String> {
+        remote::save_snippet(&self.data_dir, snippet)
+    }
+
+    pub fn delete_snippet(&self, snippet_id: &str) -> Result<(), String> {
+        remote::delete_snippet(&self.data_dir, snippet_id)
+    }
+
+    pub fn deploy_ssh_public_key(
+        &self,
+        host_id: &str,
+        secrets: &SshSecrets,
+        host_key_policy: HostKeyPolicy,
+        public_key_line: &str,
+    ) -> Result<String, SshConnectError> {
+        let profile = self
+            .list_remote_hosts()
+            .into_iter()
+            .find(|h| h.id == host_id)
+            .ok_or_else(|| SshConnectError::Message("Host tidak ditemukan.".into()))?;
+        ssh_deploy_pubkey(
+            &self.tokio_rt,
+            &self.data_dir,
+            &profile,
+            secrets,
+            host_key_policy,
+            public_key_line,
+        )
+    }
+
+    // --- Remote SSH Sessions ---
+
+    pub fn connect_remote_host(
+        &self,
+        host_id: &str,
+        secrets: &SshSecrets,
+        host_key_policy: HostKeyPolicy,
+    ) -> Result<TerminalTabInfo, SshConnectError> {
+        let profile = self
+            .list_remote_hosts()
+            .into_iter()
+            .find(|h| h.id == host_id)
+            .ok_or_else(|| SshConnectError::Message("Host tidak ditemukan.".into()))?;
+
+        let count = self.running_remotes.lock().map(|l| l.len()).unwrap_or(0);
+        if count >= MAX_REMOTE_SESSIONS {
+            return Err(SshConnectError::Message(format!(
+                "Maksimal {MAX_REMOTE_SESSIONS} sesi remote bersamaan."
+            )));
+        }
+
+        let (prefix, (cols, rows)) = (
+            match profile.protocol.as_str() {
+                "mosh" => "mosh",
+                "telnet" => "telnet",
+                _ => "ssh",
+            },
+            self.current_size(),
+        );
+        let session_id = remote::generate_id(prefix);
+        let rem_term = Arc::new(Mutex::new(TerminalEmulator::new(cols, rows)));
+        let (tx_out, rx_out) = mpsc::channel::<Vec<u8>>();
+
+        let (backend_box, active_kind): (Box<dyn VmBackend>, BackendKind) =
+            match profile.protocol.as_str() {
+                "telnet" => {
+                    let b = TelnetBackend::connect_session(
+                        &self.tokio_rt,
+                        &profile,
+                        tx_out,
+                        cols,
+                        rows,
+                    )
+                    .map_err(SshConnectError::Message)?;
+                    (Box::new(b), BackendKind::RemoteTelnet)
+                }
+                "mosh" => {
+                    match MoshBackend::connect_session(
+                        &self.tokio_rt,
+                        &self.data_dir,
+                        &profile,
+                        secrets,
+                        host_key_policy,
+                        tx_out.clone(),
+                        cols,
+                        rows,
+                    ) {
+                        Ok(b) => (Box::new(b), BackendKind::RemoteMosh),
+                        Err(MoshBootstrapError::Ssh(e)) => return Err(e),
+                        Err(MoshBootstrapError::Fatal(msg)) => {
+                            return Err(SshConnectError::Message(msg))
+                        }
+                        Err(MoshBootstrapError::ServerMissing(reason)) => {
+                            if !profile.mosh_fallback_ssh {
+                                return Err(SshConnectError::Message(format!(
+                                    "Mosh gagal: {reason}"
+                                )));
+                            }
+                            let _ = tx_out.send(
+                                format!(
+                                    "\x1b[33m[Mosh fallback ke SSH: {reason}]\x1b[0m\r\n"
+                                )
+                                .into_bytes(),
+                            );
+                            let ssh_b = SshBackend::connect_session(
+                                &self.tokio_rt,
+                                &self.data_dir,
+                                &profile,
+                                secrets,
+                                host_key_policy,
+                                tx_out,
+                                cols,
+                                rows,
+                            )?;
+                            (Box::new(ssh_b), BackendKind::RemoteSsh)
+                        }
+                    }
+                }
+                _ => {
+                    let b = SshBackend::connect_session(
+                        &self.tokio_rt,
+                        &self.data_dir,
+                        &profile,
+                        secrets,
+                        host_key_policy,
+                        tx_out,
+                        cols,
+                        rows,
+                    )?;
+                    (Box::new(b), BackendKind::RemoteSsh)
+                }
+            };
+
+        self.spawn_output_pump_for(
+            Arc::clone(&rem_term),
+            PumpTarget::Remote(session_id.clone()),
+            rx_out,
+        );
+
+        let backend_arc: Arc<Mutex<Box<dyn VmBackend>>> = Arc::new(Mutex::new(backend_box));
+        let title = profile.name.clone();
+        if let Ok(mut list) = self.running_remotes.lock() {
+            list.push(RunningRemoteSession {
+                session_id: session_id.clone(),
+                host_id: profile.id.clone(),
+                title: title.clone(),
+                backend_kind: active_kind,
+                term: Arc::clone(&rem_term),
+                backend: backend_arc,
+            });
+        }
+        if let Ok(mut active) = self.active_tab.lock() {
+            *active = Some(ActiveTab::Remote(session_id.clone()));
+        }
+        self.bump_term_revision(&rem_term);
+
+        if let Some(snip_id) = profile.startup_snippet_id.as_deref() {
+            if let Some(snippet) = self.list_snippets().into_iter().find(|s| s.id == snip_id) {
+                let mut payload = snippet.command;
+                if snippet.auto_enter && !payload.ends_with('\n') && !payload.ends_with('\r') {
+                    payload.push('\r');
+                }
+                let tx_in = self.tx_input.clone();
+                let sid = session_id.clone();
+                self.tokio_rt.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    let _ = tx_in.send(InputCmd::RawBytesRemote(sid, payload.into_bytes()));
+                });
+            }
+        }
+
+        Ok(TerminalTabInfo {
+            key: format!("remote:{session_id}"),
+            kind: "remote".into(),
+            id: session_id,
+            title,
+            backend: active_kind.as_str().into(),
+            running: true,
+            active: true,
+            host_id: Some(profile.id),
+        })
+    }
+
+    pub fn disconnect_remote_session(&self, session_id: &str) -> bool {
+        let removed = {
+            let Ok(mut list) = self.running_remotes.lock() else {
+                return false;
+            };
+            let Some(pos) = list.iter().position(|r| r.session_id == session_id) else {
+                return false;
+            };
+            list.remove(pos)
+        };
+        if let Ok(mut b) = removed.backend.lock() {
+            b.stop();
+        }
+        let was_active = self
+            .active_tab
+            .lock()
+            .ok()
+            .map(|g| matches!(g.as_ref(), Some(ActiveTab::Remote(id)) if id == session_id))
+            .unwrap_or(false);
+        if was_active {
+            self.fallback_after_tab_removed();
+        }
+        true
+    }
+
+    pub fn disconnect_all_remote_sessions(&self) {
+        let drained: Vec<RunningRemoteSession> = self
+            .running_remotes
+            .lock()
+            .map(|mut list| list.drain(..).collect())
+            .unwrap_or_default();
+        for rem in drained {
+            if let Ok(mut b) = rem.backend.lock() {
+                b.stop();
+            }
+        }
+        self.sftp.disconnect_all(&self.tokio_rt);
+        let was_remote_active = self
+            .active_tab
+            .lock()
+            .ok()
+            .map(|g| matches!(g.as_ref(), Some(ActiveTab::Remote(_))))
+            .unwrap_or(false);
+        if was_remote_active {
+            self.fallback_after_tab_removed();
+        }
+    }
+
+    // --- SFTP ---
+
+    pub fn sftp_connect(
+        &self,
+        host_id: &str,
+        secrets: &SshSecrets,
+        host_key_policy: HostKeyPolicy,
+    ) -> Result<(String, String), SshConnectError> {
+        let profile = self
+            .list_remote_hosts()
+            .into_iter()
+            .find(|h| h.id == host_id)
+            .ok_or_else(|| SshConnectError::Message("Host tidak ditemukan.".into()))?;
+        self.sftp
+            .connect(&self.tokio_rt, &self.data_dir, &profile, secrets, host_key_policy)
+    }
+
+    pub fn sftp_disconnect(&self, session_id: &str) {
+        self.sftp.disconnect(&self.tokio_rt, session_id);
+    }
+
+    pub fn sftp_list_dir(
+        &self,
+        session_id: &str,
+        path: &str,
+    ) -> Result<(String, Vec<SftpEntryInfo>), String> {
+        self.sftp.list_dir(&self.tokio_rt, session_id, path)
+    }
+
+    pub fn sftp_mkdir(&self, session_id: &str, path: &str) -> Result<(), String> {
+        self.sftp.mkdir(&self.tokio_rt, session_id, path)
+    }
+
+    pub fn sftp_rename(
+        &self,
+        session_id: &str,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<(), String> {
+        self.sftp
+            .rename(&self.tokio_rt, session_id, old_path, new_path)
+    }
+
+    pub fn sftp_delete(
+        &self,
+        session_id: &str,
+        path: &str,
+        is_dir: bool,
+    ) -> Result<(), String> {
+        self.sftp.delete(&self.tokio_rt, session_id, path, is_dir)
+    }
+
+    pub fn sftp_chmod(&self, session_id: &str, path: &str, mode: u32) -> Result<(), String> {
+        self.sftp.chmod(&self.tokio_rt, session_id, path, mode)
+    }
+
+    pub fn sftp_read_text(
+        &self,
+        session_id: &str,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<String, String> {
+        self.sftp
+            .read_text(&self.tokio_rt, session_id, path, max_bytes)
+    }
+
+    pub fn sftp_write_text(
+        &self,
+        session_id: &str,
+        path: &str,
+        content: &str,
+    ) -> Result<(), String> {
+        self.sftp
+            .write_text(&self.tokio_rt, session_id, path, content)
+    }
+
+    pub fn sftp_start_upload(
+        &self,
+        session_id: &str,
+        local_path: &str,
+        remote_path: &str,
+    ) -> Result<String, String> {
+        self.sftp
+            .start_upload(&self.tokio_rt, session_id, local_path, remote_path)
+    }
+
+    pub fn sftp_start_download(
+        &self,
+        session_id: &str,
+        remote_path: &str,
+        local_path: &str,
+    ) -> Result<String, String> {
+        self.sftp
+            .start_download(&self.tokio_rt, session_id, remote_path, local_path)
+    }
+
+    pub fn sftp_transfer_status(&self, transfer_id: &str) -> Option<SftpTransferSnapshot> {
+        self.sftp.transfer_status(transfer_id)
+    }
+
+    pub fn sftp_cancel_transfer(&self, transfer_id: &str) -> bool {
+        self.sftp.cancel_transfer(transfer_id)
+    }
+
+    pub fn ssh_connect_err_json(err: SshConnectError) -> serde_json::Value {
+        match err {
+            SshConnectError::HostKeyRejected(HostKeyCheckOutcome::Unknown {
+                host_port,
+                algorithm,
+                fingerprint,
+            }) => serde_json::json!({
+                "ok": false,
+                "error": format!("Host key baru untuk {host_port} belum dipercaya."),
+                "host_key_status": "unknown",
+                "host_port": host_port,
+                "algorithm": algorithm,
+                "fingerprint": fingerprint,
+            }),
+            SshConnectError::HostKeyRejected(HostKeyCheckOutcome::Mismatch {
+                host_port,
+                algorithm,
+                fingerprint,
+                expected_fingerprint,
+            }) => serde_json::json!({
+                "ok": false,
+                "error": format!("PERINGATAN MITM: Host key {host_port} telah berubah!"),
+                "host_key_status": "mismatch",
+                "host_port": host_port,
+                "algorithm": algorithm,
+                "fingerprint": fingerprint,
+                "expected_fingerprint": expected_fingerprint,
+            }),
+            other => serde_json::json!({
+                "ok": false,
+                "error": other.message(),
+            }),
         }
     }
 

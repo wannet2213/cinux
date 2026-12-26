@@ -2,8 +2,13 @@ pub mod backend;
 pub mod config;
 pub mod disk;
 pub mod probe;
+pub mod remote;
 pub mod session;
 
+pub use backend::mosh::{parse_mosh_connect, MoshBootstrapError};
+pub use backend::sftp::{SftpEntryInfo, SftpTransferSnapshot};
+pub use backend::ssh::{HostKeyCheckOutcome, HostKeyPolicy, SshConnectError};
+pub use backend::telnet::TelnetParser;
 pub use config::{
     build_umnet_fwd_spec, builtin_distro_catalog, default_dns_servers, default_gateway_ip,
     default_guest_ip, default_hostname, default_init_mode, default_init_mode_for_distro,
@@ -13,6 +18,9 @@ pub use config::{
     PortForwardRule, VmProfile, VmSettingsUpdate,
 };
 pub use probe::{DeviceProbe, ProbeInput};
+pub use remote::{
+    KnownHostEntry, RemoteHostProfile, SnippetEntry, SshKeyMeta, SshSecrets,
+};
 pub use session::{
     ActiveStateSnapshot, LocalSessionInfo, StartVmResponse, TerAppRuntime, TerminalTabInfo,
 };
@@ -2619,5 +2627,1017 @@ UUID=eeee-ffff /data ext4 defaults,nofail 0 2
             "port should stop listening after hot-unbind"
         );
         handle.stop();
+    }
+
+    #[test]
+    fn remote_crud_keys_and_snippets() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = TerAppRuntime::init(dir.path().to_path_buf(), test_probe_input("/tmp"), None);
+
+        // Default snippets are seeded on first access
+        let snippets = rt.list_snippets();
+        assert!(snippets.len() >= 5);
+        assert!(snippets.iter().any(|s| s.command.contains("{{service}}")));
+
+        let custom_snip = rt
+            .save_snippet(SnippetEntry {
+                id: String::new(),
+                name: "Hello".into(),
+                category: "Test".into(),
+                command: "echo hi".into(),
+                auto_enter: true,
+                created_at_epoch: 0,
+            })
+            .unwrap();
+        assert!(rt.list_snippets().iter().any(|s| s.id == custom_snip.id));
+        rt.delete_snippet(&custom_snip.id).unwrap();
+        assert!(!rt.list_snippets().iter().any(|s| s.id == custom_snip.id));
+
+        // Host CRUD
+        let saved = rt
+            .save_remote_host(RemoteHostProfile {
+                id: String::new(),
+                name: "VPS Test".into(),
+                group: "Prod".into(),
+                protocol: "ssh".into(),
+                host: "127.0.0.1".into(),
+                port: 2222,
+                username: "ubuntu".into(),
+                auth_type: "password".into(),
+                ssh_key_id: None,
+                startup_snippet_id: None,
+                keepalive_secs: 20,
+                mosh_server_path: String::new(),
+                mosh_udp_port: String::new(),
+                mosh_fallback_ssh: true,
+                created_at_epoch: 0,
+            })
+            .unwrap();
+        assert_eq!(rt.list_remote_hosts().len(), 1);
+        assert_eq!(rt.list_remote_hosts()[0].id, saved.id);
+        rt.delete_remote_host(&saved.id).unwrap();
+        assert!(rt.list_remote_hosts().is_empty());
+
+        // Ed25519 + ECDSA-P256 key generation & import (including encrypted passphrase)
+        let (k_ed, pem_ed) = rt.generate_ssh_key("hp-ed", "ed25519", "").unwrap();
+        assert_eq!(k_ed.algorithm, "ED25519");
+        assert!(k_ed.public_key.starts_with("ssh-ed25519 "));
+        assert!(k_ed.fingerprint.starts_with("SHA256:"));
+        assert!(!k_ed.has_passphrase);
+        assert!(pem_ed.contains("BEGIN OPENSSH PRIVATE KEY"));
+
+        let (k_ec, pem_ec) = rt.generate_ssh_key("hp-ec", "ecdsa_p256", "pass-123").unwrap();
+        assert!(k_ec.has_passphrase);
+        assert!(rt.import_ssh_key("bad", &pem_ec, "").is_err());
+        let (k_imp, _) = rt.import_ssh_key("hp-ec-imp", &pem_ec, "pass-123").unwrap();
+        assert_eq!(k_imp.fingerprint, k_ec.fingerprint);
+
+        assert_eq!(rt.list_ssh_keys().len(), 3);
+        rt.delete_ssh_key(&k_ed.id).unwrap();
+        assert_eq!(rt.list_ssh_keys().len(), 2);
+
+        // Known hosts
+        let kh = rt
+            .trust_known_host("example.com:22", "ssh-ed25519", "SHA256:abc")
+            .unwrap();
+        assert_eq!(kh.host_port, "example.com:22");
+        assert_eq!(rt.list_known_hosts().len(), 1);
+        rt.delete_known_host("example.com:22").unwrap();
+        assert!(rt.list_known_hosts().is_empty());
+    }
+
+    #[test]
+    fn ssh_tofu_password_key_pty_mitm_and_sftp_loopback() {
+        use russh::server::{Auth, Msg, Server as _, Session, VerifiedPublicKey};
+        use russh::{Channel, ChannelId};
+        use russh_sftp::protocol::{
+            Attrs, Data, File as SftpFile, FileAttributes, Handle, Name, OpenFlags, SftpHandle,
+            Status, StatusCode, Version,
+        };
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sftp_root = tempfile::tempdir().unwrap();
+        let sftp_root_path = sftp_root.path().to_path_buf();
+
+        let rt = TerAppRuntime::init(dir.path().to_path_buf(), test_probe_input("/tmp"), None);
+        let (user_key, user_pem) = rt.generate_ssh_key("test-user", "ed25519", "").unwrap();
+        let expected_user_fp = user_key.fingerprint.clone();
+
+        let server_host_key =
+            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                .unwrap();
+        let server_fp = server_host_key
+            .public_key()
+            .fingerprint(russh::keys::HashAlg::Sha256)
+            .to_string();
+
+        #[derive(Clone)]
+        struct TestSshServer {
+            expected_user_fp: String,
+            sftp_root: PathBuf,
+            deployed_cmd: Arc<Mutex<Option<String>>>,
+        }
+
+        struct TestSshConn {
+            expected_user_fp: String,
+            sftp_root: PathBuf,
+            deployed_cmd: Arc<Mutex<Option<String>>>,
+            channels: HashMap<ChannelId, Channel<Msg>>,
+            shell_channels: std::collections::HashSet<ChannelId>,
+        }
+
+        #[derive(Default)]
+        struct TestSftpHandler {
+            root: PathBuf,
+            next_handle: u64,
+            dirs_done: HashMap<String, bool>,
+            files: HashMap<String, PathBuf>,
+        }
+
+        impl TestSftpHandler {
+            fn resolve(&self, p: &str) -> PathBuf {
+                let rel = p.trim_start_matches('/');
+                if rel.is_empty() || rel == "." {
+                    self.root.clone()
+                } else {
+                    self.root.join(rel)
+                }
+            }
+            fn ok_status(id: u32) -> Status {
+                Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: "Ok".into(),
+                    language_tag: "en".into(),
+                }
+            }
+            fn attrs_of(meta: &std::fs::Metadata) -> FileAttributes {
+                use std::os::unix::fs::PermissionsExt;
+                FileAttributes {
+                    size: Some(meta.len()),
+                    permissions: Some(meta.permissions().mode()),
+                    ..FileAttributes::default()
+                }
+            }
+        }
+
+        impl russh_sftp::server::Handler for TestSftpHandler {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> Self::Error {
+                StatusCode::OpUnsupported
+            }
+            async fn init(
+                &mut self,
+                _v: u32,
+                _ext: HashMap<String, String>,
+            ) -> Result<Version, Self::Error> {
+                Ok(Version::new())
+            }
+            async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+                let norm = if path == "." || path.is_empty() {
+                    "/".into()
+                } else if path.starts_with('/') {
+                    path
+                } else {
+                    format!("/{path}")
+                };
+                Ok(Name {
+                    id,
+                    files: vec![SftpFile::new(norm, FileAttributes::dummy())],
+                })
+            }
+            async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+                self.next_handle += 1;
+                let h = format!("d-{}:{path}", self.next_handle);
+                self.dirs_done.insert(h.clone(), false);
+                Ok(Handle { id, handle: h.into() })
+            }
+            async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
+                let h = String::from_utf8_lossy(handle.as_bytes()).into_owned();
+                if self.dirs_done.get(&h).copied().unwrap_or(true) {
+                    return Err(StatusCode::Eof);
+                }
+                self.dirs_done.insert(h.clone(), true);
+                let path_part = h.split_once(':').map(|(_, p)| p).unwrap_or("/");
+                let full = self.resolve(path_part);
+                let rd = std::fs::read_dir(full).map_err(|_| StatusCode::NoSuchFile)?;
+                let mut files = Vec::new();
+                for entry in rd.flatten() {
+                    let meta = entry.metadata().map_err(|_| StatusCode::Failure)?;
+                    files.push(SftpFile::new(
+                        entry.file_name().to_string_lossy().into_owned(),
+                        Self::attrs_of(&meta),
+                    ));
+                }
+                Ok(Name { id, files })
+            }
+            async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+                let h = String::from_utf8_lossy(handle.as_bytes()).into_owned();
+                self.dirs_done.remove(&h);
+                self.files.remove(&h);
+                Ok(Self::ok_status(id))
+            }
+            async fn mkdir(
+                &mut self,
+                id: u32,
+                path: String,
+                _attrs: FileAttributes,
+            ) -> Result<Status, Self::Error> {
+                std::fs::create_dir_all(self.resolve(&path)).map_err(|_| StatusCode::Failure)?;
+                Ok(Self::ok_status(id))
+            }
+            async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
+                std::fs::remove_dir(self.resolve(&path)).map_err(|_| StatusCode::Failure)?;
+                Ok(Self::ok_status(id))
+            }
+            async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
+                std::fs::remove_file(self.resolve(&filename)).map_err(|_| StatusCode::NoSuchFile)?;
+                Ok(Self::ok_status(id))
+            }
+            async fn rename(
+                &mut self,
+                id: u32,
+                oldpath: String,
+                newpath: String,
+            ) -> Result<Status, Self::Error> {
+                std::fs::rename(self.resolve(&oldpath), self.resolve(&newpath))
+                    .map_err(|_| StatusCode::Failure)?;
+                Ok(Self::ok_status(id))
+            }
+            async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+                let meta =
+                    std::fs::metadata(self.resolve(&path)).map_err(|_| StatusCode::NoSuchFile)?;
+                Ok(Attrs {
+                    id,
+                    attrs: Self::attrs_of(&meta),
+                })
+            }
+            async fn setstat(
+                &mut self,
+                id: u32,
+                path: String,
+                attrs: FileAttributes,
+            ) -> Result<Status, Self::Error> {
+                use std::os::unix::fs::PermissionsExt;
+                if let Some(mode) = attrs.permissions {
+                    let full = self.resolve(&path);
+                    std::fs::set_permissions(full, std::fs::Permissions::from_mode(mode))
+                        .map_err(|_| StatusCode::Failure)?;
+                }
+                Ok(Self::ok_status(id))
+            }
+            async fn open(
+                &mut self,
+                id: u32,
+                filename: String,
+                pflags: OpenFlags,
+                _attrs: FileAttributes,
+            ) -> Result<Handle, Self::Error> {
+                let full = self.resolve(&filename);
+                if pflags.contains(OpenFlags::CREATE) {
+                    if let Some(p) = full.parent() {
+                        let _ = std::fs::create_dir_all(p);
+                    }
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.create(true).write(true).read(true);
+                    if pflags.contains(OpenFlags::TRUNCATE) {
+                        opts.truncate(true);
+                    }
+                    let _ = opts.open(&full).map_err(|_| StatusCode::Failure)?;
+                } else if !full.exists() {
+                    return Err(StatusCode::NoSuchFile);
+                }
+                self.next_handle += 1;
+                let h = format!("f-{}", self.next_handle);
+                self.files.insert(h.clone(), full);
+                Ok(Handle { id, handle: h.into() })
+            }
+            async fn read(
+                &mut self,
+                id: u32,
+                handle: SftpHandle,
+                offset: u64,
+                len: u32,
+            ) -> Result<Data, Self::Error> {
+                let h = String::from_utf8_lossy(handle.as_bytes()).into_owned();
+                let path = self.files.get(&h).ok_or(StatusCode::NoSuchFile)?;
+                let mut f = std::fs::File::open(path).map_err(|_| StatusCode::NoSuchFile)?;
+                f.seek(SeekFrom::Start(offset))
+                    .map_err(|_| StatusCode::Failure)?;
+                let mut buf = vec![0u8; len as usize];
+                use std::io::Read;
+                let n = f.read(&mut buf).map_err(|_| StatusCode::Failure)?;
+                if n == 0 {
+                    return Err(StatusCode::Eof);
+                }
+                buf.truncate(n);
+                Ok(Data { id, data: buf })
+            }
+            async fn write(
+                &mut self,
+                id: u32,
+                handle: SftpHandle,
+                offset: u64,
+                data: Vec<u8>,
+            ) -> Result<Status, Self::Error> {
+                let h = String::from_utf8_lossy(handle.as_bytes()).into_owned();
+                let path = self.files.get(&h).ok_or(StatusCode::NoSuchFile)?;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .open(path)
+                    .map_err(|_| StatusCode::Failure)?;
+                f.seek(SeekFrom::Start(offset))
+                    .map_err(|_| StatusCode::Failure)?;
+                f.write_all(&data).map_err(|_| StatusCode::Failure)?;
+                Ok(Self::ok_status(id))
+            }
+        }
+
+        impl russh::server::Server for TestSshServer {
+            type Handler = TestSshConn;
+            fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self::Handler {
+                TestSshConn {
+                    expected_user_fp: self.expected_user_fp.clone(),
+                    sftp_root: self.sftp_root.clone(),
+                    deployed_cmd: Arc::clone(&self.deployed_cmd),
+                    channels: HashMap::new(),
+                    shell_channels: std::collections::HashSet::new(),
+                }
+            }
+        }
+
+        impl russh::server::Handler for TestSshConn {
+            type Error = russh::Error;
+            async fn auth_password(&mut self, user: &str, pw: &str) -> Result<Auth, Self::Error> {
+                if user == "alice" && pw == "secret123" {
+                    Ok(Auth::Accept)
+                } else {
+                    Ok(Auth::reject())
+                }
+            }
+            async fn auth_publickey(
+                &mut self,
+                user: &str,
+                key: VerifiedPublicKey<'_>,
+            ) -> Result<Auth, Self::Error> {
+                let fp = key
+                    .public_key
+                    .fingerprint(russh::keys::HashAlg::Sha256)
+                    .to_string();
+                if user == "alice" && fp == self.expected_user_fp {
+                    Ok(Auth::Accept)
+                } else {
+                    Ok(Auth::reject())
+                }
+            }
+            async fn channel_open_session(
+                &mut self,
+                ch: Channel<Msg>,
+                reply: russh::server::ChannelOpenHandle,
+                _session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                self.channels.insert(ch.id(), ch);
+                reply.accept().await;
+                Ok(())
+            }
+            async fn pty_request(
+                &mut self,
+                ch: ChannelId,
+                _term: &str,
+                _cols: u32,
+                _rows: u32,
+                _pw: u32,
+                _ph: u32,
+                _modes: &[(russh::Pty, u32)],
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(ch)?;
+                Ok(())
+            }
+            async fn shell_request(
+                &mut self,
+                ch: ChannelId,
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                self.shell_channels.insert(ch);
+                session.channel_success(ch)?;
+                let _ = session.data(ch, b"SHELL_READY\r\n".to_vec());
+                Ok(())
+            }
+            async fn data(
+                &mut self,
+                ch: ChannelId,
+                data: &[u8],
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                if self.shell_channels.contains(&ch) {
+                    let _ = session.data(ch, data.to_vec());
+                }
+                Ok(())
+            }
+            async fn exec_request(
+                &mut self,
+                ch: ChannelId,
+                data: &[u8],
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                let cmd = String::from_utf8_lossy(data).into_owned();
+                if let Ok(mut g) = self.deployed_cmd.lock() {
+                    *g = Some(cmd);
+                }
+                session.channel_success(ch)?;
+                session.exit_status_request(ch, 0)?;
+                session.eof(ch)?;
+                session.close(ch)?;
+                Ok(())
+            }
+            async fn subsystem_request(
+                &mut self,
+                ch: ChannelId,
+                name: &str,
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                if name == "sftp" {
+                    if let Some(channel) = self.channels.remove(&ch) {
+                        session.channel_success(ch)?;
+                        let handler = TestSftpHandler {
+                            root: self.sftp_root.clone(),
+                            ..Default::default()
+                        };
+                        tokio::spawn(async move {
+                            russh_sftp::server::run(channel.into_stream(), handler).await;
+                        });
+                        return Ok(());
+                    }
+                }
+                session.channel_failure(ch)?;
+                Ok(())
+            }
+        }
+
+        let deployed_cmd = Arc::new(Mutex::new(None));
+        let server_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut cfg = russh::server::Config::default();
+        cfg.auth_rejection_time = Duration::from_secs(0);
+        cfg.auth_rejection_time_initial = Some(Duration::from_secs(0));
+        cfg.keys = vec![server_host_key];
+        let cfg = Arc::new(cfg);
+
+        let (port_tx, port_rx) = std::sync::mpsc::channel();
+        let deployed_srv = Arc::clone(&deployed_cmd);
+        let srv_root = sftp_root_path.clone();
+        server_rt.spawn(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            port_tx.send(port).unwrap();
+            let mut srv = TestSshServer {
+                expected_user_fp,
+                sftp_root: srv_root,
+                deployed_cmd: deployed_srv,
+            };
+            let _ = srv.run_on_socket(cfg, &listener).await;
+        });
+        let port = port_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let host_pw = rt
+            .save_remote_host(RemoteHostProfile {
+                id: String::new(),
+                name: "Loopback PW".into(),
+                group: "Test".into(),
+                protocol: "ssh".into(),
+                host: "127.0.0.1".into(),
+                port,
+                username: "alice".into(),
+                auth_type: "password".into(),
+                ssh_key_id: None,
+                startup_snippet_id: None,
+                keepalive_secs: 15,
+                mosh_server_path: String::new(),
+                mosh_udp_port: String::new(),
+                mosh_fallback_ssh: true,
+                created_at_epoch: 0,
+            })
+            .unwrap();
+
+        let pw_secrets = SshSecrets::from_raw("secret123", "", "");
+        // 1) Unknown host key rejected under Ask policy (TOFU)
+        match rt.connect_remote_host(&host_pw.id, &pw_secrets, HostKeyPolicy::Ask) {
+            Err(SshConnectError::HostKeyRejected(HostKeyCheckOutcome::Unknown {
+                fingerprint,
+                ..
+            })) => assert_eq!(fingerprint, server_fp),
+            other => panic!("expected Unknown host key rejection, got {other:?}"),
+        }
+
+        // 2) TrustAndSave + password auth connects and opens remote tab
+        let tab = rt
+            .connect_remote_host(&host_pw.id, &pw_secrets, HostKeyPolicy::TrustAndSave)
+            .expect("SSH password connect should succeed");
+        assert_eq!(tab.kind, "remote");
+        assert!(rt.list_terminal_tabs().iter().any(|t| t.key == tab.key));
+        rt.send_bytes_to_tab(&tab.key, b"PING_SSH_OK\r").unwrap();
+
+        let mut saw_echo = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let txt = rt.visible_text();
+            if txt.contains("SHELL_READY") && txt.contains("PING_SSH_OK") {
+                saw_echo = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(saw_echo, "expected PTY shell banner and echo, got: {}", rt.visible_text());
+
+        // 3) Deploy public key over exec channel
+        let deploy_msg = rt
+            .deploy_ssh_public_key(&host_pw.id, &pw_secrets, HostKeyPolicy::Ask, &user_key.public_key)
+            .expect("deploy_ssh_public_key should succeed");
+        assert!(deploy_msg.contains("authorized_keys"));
+        assert!(deployed_cmd
+            .lock()
+            .unwrap()
+            .as_deref()
+            .unwrap_or("")
+            .contains("authorized_keys"));
+
+        // 4) SSH Key authentication with saved known_host under Ask policy
+        let host_key_auth = rt
+            .save_remote_host(RemoteHostProfile {
+                id: String::new(),
+                name: "Loopback Key".into(),
+                group: "Test".into(),
+                protocol: "ssh".into(),
+                host: "127.0.0.1".into(),
+                port,
+                username: "alice".into(),
+                auth_type: "key".into(),
+                ssh_key_id: Some(user_key.id.clone()),
+                startup_snippet_id: None,
+                keepalive_secs: 15,
+                mosh_server_path: String::new(),
+                mosh_udp_port: String::new(),
+                mosh_fallback_ssh: true,
+                created_at_epoch: 0,
+            })
+            .unwrap();
+        let key_secrets = SshSecrets::from_raw("", user_pem.as_str(), "");
+        let key_tab = rt
+            .connect_remote_host(&host_key_auth.id, &key_secrets, HostKeyPolicy::Ask)
+            .expect("SSH key connect should succeed");
+        assert!(rt.disconnect_remote_session(&key_tab.id));
+        assert!(rt.disconnect_remote_session(&tab.id));
+
+        // 5) SFTP full lifecycle: mkdir, write_text, read_text, list_dir, rename, chmod, upload, download, delete
+        let (sid, cwd) = rt
+            .sftp_connect(&host_key_auth.id, &key_secrets, HostKeyPolicy::Ask)
+            .expect("SFTP connect should succeed");
+        assert_eq!(cwd, "/");
+        rt.sftp_mkdir(&sid, "/demo").unwrap();
+        rt.sftp_write_text(&sid, "/demo/note.txt", "halo cinux sftp")
+            .unwrap();
+        assert_eq!(
+            rt.sftp_read_text(&sid, "/demo/note.txt", 64 * 1024).unwrap(),
+            "halo cinux sftp"
+        );
+        let (_, entries) = rt.sftp_list_dir(&sid, "/demo").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "note.txt");
+        rt.sftp_rename(&sid, "/demo/note.txt", "/demo/note2.txt")
+            .unwrap();
+        rt.sftp_chmod(&sid, "/demo/note2.txt", 0o600).unwrap();
+
+        let local_src = dir.path().join("up.txt");
+        let local_dst = dir.path().join("down.txt");
+        std::fs::write(&local_src, b"streamed-payload-12345").unwrap();
+        let up_id = rt
+            .sftp_start_upload(&sid, &local_src.to_string_lossy(), "/demo/up.txt")
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if rt.sftp_transfer_status(&up_id).map(|t| t.status) == Some("completed".into()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            rt.sftp_transfer_status(&up_id).unwrap().status,
+            "completed"
+        );
+
+        let dl_id = rt
+            .sftp_start_download(&sid, "/demo/up.txt", &local_dst.to_string_lossy())
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if rt.sftp_transfer_status(&dl_id).map(|t| t.status) == Some("completed".into()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            std::fs::read(&local_dst).unwrap(),
+            b"streamed-payload-12345"
+        );
+
+        rt.sftp_delete(&sid, "/demo", true).unwrap();
+        rt.sftp_disconnect(&sid);
+
+        // 6) MITM mismatch detection when stored fingerprint differs
+        let hp = format!("127.0.0.1:{port}");
+        rt.trust_known_host(&hp, "ssh-ed25519", "SHA256:TAMPERED")
+            .unwrap();
+        match rt.connect_remote_host(&host_pw.id, &pw_secrets, HostKeyPolicy::Ask) {
+            Err(SshConnectError::HostKeyRejected(HostKeyCheckOutcome::Mismatch {
+                fingerprint,
+                expected_fingerprint,
+                ..
+            })) => {
+                assert_eq!(fingerprint, server_fp);
+                assert_eq!(expected_fingerprint, "SHA256:TAMPERED");
+            }
+            other => panic!("expected Mismatch host key rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn telnet_iac_negotiation_naws_ttype_and_loopback() {
+        use crate::backend::telnet::{DO, DONT, IAC, OPT_ECHO, OPT_NAWS, OPT_SGA, OPT_TTYPE, SB, SE, WILL};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // Unit-test TelnetParser RFC 854 handling
+        let mut parser = TelnetParser::new(80, 24);
+        let (disp, rep) = parser.feed(&[
+            IAC, DO, OPT_NAWS, IAC, DO, OPT_TTYPE, IAC, WILL, OPT_ECHO, IAC, WILL, OPT_SGA, IAC,
+            DO, 99, IAC, IAC, b'A',
+        ]);
+        assert_eq!(disp, vec![IAC, b'A']);
+        assert!(parser.naws_enabled);
+        assert!(parser.server_sga);
+        assert!(rep.windows(3).any(|w| w == [IAC, WILL, OPT_NAWS]));
+        assert!(rep.windows(3).any(|w| w == [IAC, WILL, OPT_TTYPE]));
+        assert!(rep.windows(3).any(|w| w == [IAC, DO, OPT_ECHO]));
+        assert!(rep.windows(3).any(|w| w == [IAC, DO, OPT_SGA]));
+        assert!(rep.windows(3).any(|w| w == [IAC, 252, 99])); // IAC WONT 99
+        let (_, ttype_rep) = parser.feed(&[IAC, SB, OPT_TTYPE, 1, IAC, SE]);
+        let mut expected_ttype = vec![IAC, SB, OPT_TTYPE, 0];
+        expected_ttype.extend_from_slice(b"xterm-256color");
+        expected_ttype.extend_from_slice(&[IAC, SE]);
+        assert_eq!(ttype_rep, expected_ttype);
+        let _ = DONT;
+
+        // NAWS 0xFF byte doubling check
+        let naws_ff = TelnetParser::encode_naws(255, 24);
+        assert_eq!(naws_ff, vec![IAC, SB, OPT_NAWS, 0, 255, 255, 0, 24, IAC, SE]);
+
+        // Outgoing escaping check (line mode vs char mode)
+        let line_parser = TelnetParser::new(80, 24);
+        assert_eq!(line_parser.encode_outgoing(b"ls\r"), b"ls\r\n");
+        assert_eq!(line_parser.encode_outgoing(&[IAC]), vec![IAC, IAC]);
+        assert_eq!(parser.encode_outgoing(b"ls\r"), b"ls\r");
+
+        // Loopback TCP Telnet server integration test
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (srv_tx, srv_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+            sock.write_all(&[IAC, DO, OPT_NAWS, IAC, DO, OPT_TTYPE, IAC, WILL, OPT_SGA])
+                .unwrap();
+            sock.write_all(b"TELNET_READY\r\n").unwrap();
+            let mut buf = [0u8; 512];
+            let mut all = Vec::new();
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_secs(3) {
+                match sock.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        all.extend_from_slice(&buf[..n]);
+                        let has_ping = all.windows(7).any(|w| w == b"PING_TN");
+                        let has_naws = all.windows(3).any(|w| w == [IAC, WILL, OPT_NAWS]);
+                        let has_ttype = all.windows(3).any(|w| w == [IAC, WILL, OPT_TTYPE]);
+                        if has_ping && has_naws && has_ttype {
+                            let _ = sock.write_all(b"ECHO_TN\r\n");
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = srv_tx.send(all);
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let rt = TerAppRuntime::init(dir.path().to_path_buf(), test_probe_input("/tmp"), None);
+        let host = rt
+            .save_remote_host(RemoteHostProfile {
+                id: String::new(),
+                name: "Router Telnet".into(),
+                group: "Lab".into(),
+                protocol: "telnet".into(),
+                host: "127.0.0.1".into(),
+                port,
+                username: "telnet".into(),
+                auth_type: "prompt".into(),
+                ssh_key_id: None,
+                startup_snippet_id: None,
+                keepalive_secs: 20,
+                mosh_server_path: String::new(),
+                mosh_udp_port: String::new(),
+                mosh_fallback_ssh: true,
+                created_at_epoch: 0,
+            })
+            .unwrap();
+        let tab = rt
+            .connect_remote_host(&host.id, &SshSecrets::default(), HostKeyPolicy::Ask)
+            .expect("Telnet connect should succeed");
+        assert_eq!(tab.backend, "remote_telnet");
+        rt.send_bytes_to_tab(&tab.key, b"PING_TN\r").unwrap();
+
+        let mut saw_echo = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            let txt = rt.visible_text();
+            if txt.contains("TELNET_READY") && txt.contains("ECHO_TN") {
+                saw_echo = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(saw_echo, "expected Telnet banner & echo, got: {}", rt.visible_text());
+        let received = srv_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(received.windows(3).any(|w| w == [IAC, WILL, OPT_NAWS]));
+        assert!(received.windows(3).any(|w| w == [IAC, WILL, OPT_TTYPE]));
+        assert!(rt.disconnect_remote_session(&tab.id));
+    }
+
+    #[test]
+    fn mosh_connect_parser_udp_ssp_loopback_and_ssh_fallback() {
+        use mosh_rs::{Base64Key, Direction, Fragmenter, Instruction, PacketState, Session as MoshCrypto};
+        use russh::server::{Auth, Msg, Server as _, Session, VerifiedPublicKey};
+        use russh::{Channel, ChannelId};
+        use std::net::UdpSocket;
+        use std::sync::{Arc, Mutex};
+
+        // 1) Unit-test parse_mosh_connect
+        let key_str = "AAAAAAAAAAAAAAAAAAAAAA"; // 22 valid canonical base64 chars (128-bit zero key)
+        let motd = format!("Welcome to VPS\n\nMOSH CONNECT 60001 {key_str}\n");
+        assert_eq!(parse_mosh_connect(&motd).unwrap(), (60001, key_str.into()));
+        assert!(parse_mosh_connect("no mosh here").is_err());
+        assert!(parse_mosh_connect("MOSH CONNECT 0 AAAAAAAAAAAAAAAAAAAAAA").is_err());
+        assert!(parse_mosh_connect("MOSH CONNECT 60001 badkey").is_err());
+
+        // 2) Bind loopback UDP SSP mock server
+        let udp_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp_sock.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let udp_port = udp_sock.local_addr().unwrap().port();
+        let mosh_key = Base64Key::from_printable(key_str).unwrap();
+        let observed_ports = Arc::new(Mutex::new(Vec::<u16>::new()));
+        let observed_ports_bg = Arc::clone(&observed_ports);
+        let stop_udp = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_udp_bg = Arc::clone(&stop_udp);
+        std::thread::spawn(move || {
+            let mut crypto = MoshCrypto::new(&mosh_key);
+            let mut packets = PacketState::default();
+            let mut fragmenter = Fragmenter::default();
+            let mut buf = [0u8; 2048];
+            let mut seq_state = 1u64;
+            let t0 = std::time::Instant::now();
+            let payload_text = b"MOSH_UDP_OK\r\n";
+            // Encode HostMessage { instruction: [HostInstruction { hostbytes: HostBytes { hoststring: payload_text } }] }
+            let mut hb = vec![0x22, payload_text.len() as u8];
+            hb.extend_from_slice(payload_text);
+            let mut hi = vec![0x12, hb.len() as u8];
+            hi.extend_from_slice(&hb);
+            let mut diff = vec![0x0a, hi.len() as u8];
+            diff.extend_from_slice(&hi);
+
+            while !stop_udp_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok((n, from)) = udp_sock.recv_from(&mut buf) {
+                    if crypto.decrypt(&buf[..n]).is_ok() {
+                        if let Ok(mut ports) = observed_ports_bg.lock() {
+                            if !ports.contains(&from.port()) {
+                                ports.push(from.port());
+                            }
+                        }
+                        let inst = Instruction::new(0, seq_state, 0, 0, diff.clone(), Vec::new());
+                        seq_state += 1;
+                        if let Ok(frags) = fragmenter.fragment(&inst, 1200) {
+                            let now_ms = t0.elapsed().as_millis() as u64;
+                            for frag in frags {
+                                let out = packets.new_packet(now_ms, frag.to_bytes());
+                                if let Ok(dg) = crypto.encrypt(
+                                    out.seq,
+                                    Direction::ToClient,
+                                    &out.packet.to_plaintext(),
+                                ) {
+                                    let _ = udp_sock.send_to(&dg, from);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // 3) Loopback SSH server supporting both mosh bootstrap and missing mosh-server (exit 127)
+        #[derive(Clone)]
+        struct MoshSshSrv {
+            udp_port: u16,
+            key_str: String,
+            simulate_missing: Arc<std::sync::atomic::AtomicBool>,
+        }
+        struct MoshSshConn {
+            udp_port: u16,
+            key_str: String,
+            simulate_missing: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl russh::server::Server for MoshSshSrv {
+            type Handler = MoshSshConn;
+            fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self::Handler {
+                MoshSshConn {
+                    udp_port: self.udp_port,
+                    key_str: self.key_str.clone(),
+                    simulate_missing: Arc::clone(&self.simulate_missing),
+                }
+            }
+        }
+        impl russh::server::Handler for MoshSshConn {
+            type Error = russh::Error;
+            async fn auth_password(&mut self, user: &str, pw: &str) -> Result<Auth, Self::Error> {
+                if user == "bob" && pw == "pw" {
+                    Ok(Auth::Accept)
+                } else {
+                    Ok(Auth::reject())
+                }
+            }
+            async fn auth_publickey(
+                &mut self,
+                _u: &str,
+                _k: VerifiedPublicKey<'_>,
+            ) -> Result<Auth, Self::Error> {
+                Ok(Auth::reject())
+            }
+            async fn channel_open_session(
+                &mut self,
+                _ch: Channel<Msg>,
+                reply: russh::server::ChannelOpenHandle,
+                _s: &mut Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+            async fn pty_request(
+                &mut self,
+                ch: ChannelId,
+                _term: &str,
+                _c: u32,
+                _r: u32,
+                _pw: u32,
+                _ph: u32,
+                _m: &[(russh::Pty, u32)],
+                s: &mut Session,
+            ) -> Result<(), Self::Error> {
+                s.channel_success(ch)?;
+                Ok(())
+            }
+            async fn shell_request(&mut self, ch: ChannelId, s: &mut Session) -> Result<(), Self::Error> {
+                s.channel_success(ch)?;
+                let _ = s.data(ch, b"SSH_FALLBACK_READY\r\n".to_vec());
+                Ok(())
+            }
+            async fn exec_request(
+                &mut self,
+                ch: ChannelId,
+                _data: &[u8],
+                s: &mut Session,
+            ) -> Result<(), Self::Error> {
+                s.channel_success(ch)?;
+                if self.simulate_missing.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = s.extended_data(ch, 1, b"sh: mosh-server: not found\n".to_vec());
+                    s.exit_status_request(ch, 127)?;
+                } else {
+                    let banner = format!("MOSH CONNECT {} {}\n", self.udp_port, self.key_str);
+                    let _ = s.data(ch, banner.into_bytes());
+                    s.exit_status_request(ch, 0)?;
+                }
+                s.eof(ch)?;
+                s.close(ch)?;
+                Ok(())
+            }
+        }
+
+        let simulate_missing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut cfg = russh::server::Config::default();
+        cfg.auth_rejection_time = Duration::from_secs(0);
+        cfg.auth_rejection_time_initial = Some(Duration::from_secs(0));
+        cfg.keys = vec![
+            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                .unwrap(),
+        ];
+        let cfg = Arc::new(cfg);
+        let (ptx, prx) = std::sync::mpsc::channel();
+        let sim_bg = Arc::clone(&simulate_missing);
+        let k_bg = key_str.to_owned();
+        server_rt.spawn(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            ptx.send(listener.local_addr().unwrap().port()).unwrap();
+            let mut srv = MoshSshSrv {
+                udp_port,
+                key_str: k_bg,
+                simulate_missing: sim_bg,
+            };
+            let _ = srv.run_on_socket(cfg, &listener).await;
+        });
+        let ssh_port = prx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let rt = TerAppRuntime::init(dir.path().to_path_buf(), test_probe_input("/tmp"), None);
+        let host = rt
+            .save_remote_host(RemoteHostProfile {
+                id: String::new(),
+                name: "Mosh VPS".into(),
+                group: "Test".into(),
+                protocol: "mosh".into(),
+                host: "127.0.0.1".into(),
+                port: ssh_port,
+                username: "bob".into(),
+                auth_type: "password".into(),
+                ssh_key_id: None,
+                startup_snippet_id: None,
+                keepalive_secs: 15,
+                mosh_server_path: String::new(),
+                mosh_udp_port: String::new(),
+                mosh_fallback_ssh: true,
+                created_at_epoch: 0,
+            })
+            .unwrap();
+        let secrets = SshSecrets::from_raw("pw", "", "");
+        let tab = rt
+            .connect_remote_host(&host.id, &secrets, HostKeyPolicy::TrustAndSave)
+            .expect("Mosh connect should succeed");
+        assert_eq!(tab.backend, "remote_mosh");
+
+        let mut saw_mosh_diff = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if rt.visible_text().contains("MOSH_UDP_OK") {
+                saw_mosh_diff = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(saw_mosh_diff, "expected MOSH_UDP_OK on terminal, got: {}", rt.visible_text());
+
+        // Trigger roaming via notify_network_changed and confirm new UDP source port is used
+        let ports_before = observed_ports.lock().unwrap().len();
+        rt.notify_network_changed();
+        rt.send_bytes_to_tab(&tab.key, b"x").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if observed_ports.lock().unwrap().len() > ports_before {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(
+            observed_ports.lock().unwrap().len() > ports_before,
+            "expected Mosh to rotate UDP source port on network change"
+        );
+        assert!(rt.disconnect_remote_session(&tab.id));
+        stop_udp.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        // 4) Simulate missing mosh-server (exit 127) -> auto-fallback to SSH
+        simulate_missing.store(true, std::sync::atomic::Ordering::Relaxed);
+        let fb_tab = rt
+            .connect_remote_host(&host.id, &secrets, HostKeyPolicy::Ask)
+            .expect("Mosh should fall back cleanly to SSH");
+        assert_eq!(fb_tab.backend, "remote_ssh");
+        let mut saw_fb = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            if rt.visible_text().contains("SSH_FALLBACK_READY") {
+                saw_fb = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(saw_fb, "expected SSH_FALLBACK_READY, got: {}", rt.visible_text());
+        assert!(rt.disconnect_remote_session(&fb_tab.id));
     }
 }

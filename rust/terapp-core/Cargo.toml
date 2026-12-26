@@ -16,6 +16,12 @@ hex = "0.4"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "optimization"] }
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv4-fragmentation", "socket-tcp"] }
+russh = { version = "0.67", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh-sftp = "4"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "fs"] }
+zeroize = { version = "1", features = ["derive"] }
+rand = "0.10"
+mosh-rs = "0.1"
 
 [dev-dependencies]
 tempfile = "3"

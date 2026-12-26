@@ -119,7 +119,74 @@ data class TerminalTabInfo(
     val title: String,
     val backend: String,
     val running: Boolean,
-    val active: Boolean
+    val active: Boolean,
+    val hostId: String? = null
+)
+
+data class RemoteHostInfo(
+    val id: String,
+    val name: String,
+    val group: String = "",
+    val protocol: String = "ssh",
+    val host: String,
+    val port: Int = 22,
+    val username: String = "root",
+    val authType: String = "password",
+    val sshKeyId: String? = null,
+    val startupSnippetId: String? = null,
+    val keepaliveSecs: Int = 20,
+    val moshServerPath: String = "",
+    val moshUdpPort: String = "",
+    val moshFallbackSsh: Boolean = true,
+    val createdAtEpoch: Long = 0L
+)
+
+data class SshKeyMetaInfo(
+    val id: String,
+    val name: String,
+    val algorithm: String,
+    val publicKey: String,
+    val fingerprint: String,
+    val hasPassphrase: Boolean = false,
+    val createdAtEpoch: Long = 0L
+)
+
+data class SnippetInfo(
+    val id: String,
+    val name: String,
+    val category: String = "General",
+    val command: String,
+    val autoEnter: Boolean = true,
+    val createdAtEpoch: Long = 0L
+)
+
+data class KnownHostInfo(
+    val hostPort: String,
+    val algorithm: String,
+    val fingerprintSha256: String,
+    val firstSeenEpoch: Long = 0L,
+    val lastSeenEpoch: Long = 0L
+)
+
+data class SftpEntryInfo(
+    val name: String,
+    val path: String,
+    val isDir: Boolean,
+    val isSymlink: Boolean,
+    val size: Long,
+    val permissions: Int,
+    val modifiedEpoch: Long
+)
+
+data class SftpTransferInfo(
+    val id: String,
+    val direction: String,
+    val localPath: String,
+    val remotePath: String,
+    val bytesDone: Long,
+    val totalBytes: Long,
+    val status: String,
+    val error: String? = null
 )
 
 class TerminalSnapshot(
@@ -304,6 +371,56 @@ object TerAppNative {
     external fun nativeSelectTerminalTab(tabKey: String): String
     external fun nativeStopVmById(vmId: String): String
     external fun nativeStopAllVms(): String
+    external fun nativeSendBytesToTab(tabKey: String, bytes: ByteArray): String
+    external fun nativeListRemoteHostsJson(): String
+    external fun nativeSaveRemoteHost(hostJson: String): String
+    external fun nativeDeleteRemoteHost(hostId: String): String
+    external fun nativeListSshKeysJson(): String
+    external fun nativeGenerateSshKey(name: String, algorithm: String, passphrase: String): String
+    external fun nativeImportSshKey(name: String, privateKeyPem: String, passphrase: String): String
+    external fun nativeDeleteSshKey(keyId: String): String
+    external fun nativeDeploySshPublicKey(
+        hostId: String,
+        password: String,
+        privateKeyPem: String,
+        passphrase: String,
+        hostKeyPolicy: String,
+        publicKeyLine: String
+    ): String
+    external fun nativeListKnownHostsJson(): String
+    external fun nativeTrustKnownHost(hostPort: String, algorithm: String, fingerprint: String): String
+    external fun nativeDeleteKnownHost(hostPort: String): String
+    external fun nativeListSnippetsJson(): String
+    external fun nativeSaveSnippet(snippetJson: String): String
+    external fun nativeDeleteSnippet(snippetId: String): String
+    external fun nativeConnectRemoteHost(
+        hostId: String,
+        password: String,
+        privateKeyPem: String,
+        passphrase: String,
+        hostKeyPolicy: String
+    ): String
+    external fun nativeDisconnectRemoteSession(sessionId: String): String
+    external fun nativeDisconnectAllRemoteSessions(): String
+    external fun nativeSftpConnect(
+        hostId: String,
+        password: String,
+        privateKeyPem: String,
+        passphrase: String,
+        hostKeyPolicy: String
+    ): String
+    external fun nativeSftpDisconnect(sessionId: String): String
+    external fun nativeSftpListDir(sessionId: String, path: String): String
+    external fun nativeSftpMkdir(sessionId: String, path: String): String
+    external fun nativeSftpRename(sessionId: String, oldPath: String, newPath: String): String
+    external fun nativeSftpDelete(sessionId: String, path: String, isDir: Boolean): String
+    external fun nativeSftpChmod(sessionId: String, path: String, mode: Int): String
+    external fun nativeSftpReadText(sessionId: String, path: String, maxBytes: Int): String
+    external fun nativeSftpWriteText(sessionId: String, path: String, content: String): String
+    external fun nativeSftpStartUpload(sessionId: String, localPath: String, remotePath: String): String
+    external fun nativeSftpStartDownload(sessionId: String, remotePath: String, localPath: String): String
+    external fun nativeSftpTransferStatus(transferId: String): String
+    external fun nativeSftpCancelTransfer(transferId: String): String
     external fun nativeAvfPushOutput(bytes: ByteArray)
     external fun nativeAvfPollInput(): ByteArray?
 
@@ -464,12 +581,153 @@ object TerAppNative {
                         title = o.optString("title"),
                         backend = o.optString("backend", "diagnostic_shell"),
                         running = o.optBoolean("running", false),
-                        active = o.optBoolean("active", false)
+                        active = o.optBoolean("active", false),
+                        hostId = if (o.isNull("host_id")) null else o.optString("host_id").takeIf { it.isNotBlank() }
                     )
                 )
             }
         }
     }.getOrDefault(emptyList())
+
+    fun parseRemoteHosts(json: String): List<RemoteHostInfo> = runCatching {
+        val arr = JSONArray(json)
+        buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    RemoteHostInfo(
+                        id = o.optString("id"),
+                        name = o.optString("name"),
+                        group = o.optString("group", ""),
+                        protocol = o.optString("protocol", "ssh"),
+                        host = o.optString("host"),
+                        port = o.optInt("port", 22),
+                        username = o.optString("username", "root"),
+                        authType = o.optString("auth_type", "password"),
+                        sshKeyId = if (o.isNull("ssh_key_id")) null else o.optString("ssh_key_id").takeIf { it.isNotBlank() },
+                        startupSnippetId = if (o.isNull("startup_snippet_id")) null else o.optString("startup_snippet_id").takeIf { it.isNotBlank() },
+                        keepaliveSecs = o.optInt("keepalive_secs", 20),
+                        moshServerPath = o.optString("mosh_server_path", ""),
+                        moshUdpPort = o.optString("mosh_udp_port", ""),
+                        moshFallbackSsh = o.optBoolean("mosh_fallback_ssh", true),
+                        createdAtEpoch = o.optLong("created_at_epoch", 0L)
+                    )
+                )
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    fun remoteHostToJson(h: RemoteHostInfo): String = JSONObject()
+        .put("id", h.id)
+        .put("name", h.name)
+        .put("group", h.group)
+        .put("protocol", h.protocol)
+        .put("host", h.host)
+        .put("port", h.port)
+        .put("username", h.username)
+        .put("auth_type", h.authType)
+        .put("ssh_key_id", h.sshKeyId ?: JSONObject.NULL)
+        .put("startup_snippet_id", h.startupSnippetId ?: JSONObject.NULL)
+        .put("keepalive_secs", h.keepaliveSecs)
+        .put("mosh_server_path", h.moshServerPath)
+        .put("mosh_udp_port", h.moshUdpPort)
+        .put("mosh_fallback_ssh", h.moshFallbackSsh)
+        .put("created_at_epoch", h.createdAtEpoch)
+        .toString()
+
+    fun parseSshKeys(json: String): List<SshKeyMetaInfo> = runCatching {
+        val arr = JSONArray(json)
+        buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    SshKeyMetaInfo(
+                        id = o.optString("id"),
+                        name = o.optString("name"),
+                        algorithm = o.optString("algorithm"),
+                        publicKey = o.optString("public_key"),
+                        fingerprint = o.optString("fingerprint"),
+                        hasPassphrase = o.optBoolean("has_passphrase", false),
+                        createdAtEpoch = o.optLong("created_at_epoch", 0L)
+                    )
+                )
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    fun parseSnippets(json: String): List<SnippetInfo> = runCatching {
+        val arr = JSONArray(json)
+        buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    SnippetInfo(
+                        id = o.optString("id"),
+                        name = o.optString("name"),
+                        category = o.optString("category", "General"),
+                        command = o.optString("command"),
+                        autoEnter = o.optBoolean("auto_enter", true),
+                        createdAtEpoch = o.optLong("created_at_epoch", 0L)
+                    )
+                )
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    fun snippetToJson(s: SnippetInfo): String = JSONObject()
+        .put("id", s.id)
+        .put("name", s.name)
+        .put("category", s.category)
+        .put("command", s.command)
+        .put("auto_enter", s.autoEnter)
+        .put("created_at_epoch", s.createdAtEpoch)
+        .toString()
+
+    fun parseKnownHosts(json: String): List<KnownHostInfo> = runCatching {
+        val arr = JSONArray(json)
+        buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    KnownHostInfo(
+                        hostPort = o.optString("host_port"),
+                        algorithm = o.optString("algorithm"),
+                        fingerprintSha256 = o.optString("fingerprint_sha256"),
+                        firstSeenEpoch = o.optLong("first_seen_epoch", 0L),
+                        lastSeenEpoch = o.optLong("last_seen_epoch", 0L)
+                    )
+                )
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    fun parseSftpEntries(arr: JSONArray): List<SftpEntryInfo> = buildList(arr.length()) {
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            add(
+                SftpEntryInfo(
+                    name = o.optString("name"),
+                    path = o.optString("path"),
+                    isDir = o.optBoolean("is_dir", false),
+                    isSymlink = o.optBoolean("is_symlink", false),
+                    size = o.optLong("size", 0L),
+                    permissions = o.optInt("permissions", 0),
+                    modifiedEpoch = o.optLong("modified_epoch", 0L)
+                )
+            )
+        }
+    }
+
+    fun parseSftpTransfer(o: JSONObject): SftpTransferInfo = SftpTransferInfo(
+        id = o.optString("id"),
+        direction = o.optString("direction"),
+        localPath = o.optString("local_path"),
+        remotePath = o.optString("remote_path"),
+        bytesDone = o.optLong("bytes_done", 0L),
+        totalBytes = o.optLong("total_bytes", 0L),
+        status = o.optString("status"),
+        error = if (o.isNull("error")) null else o.optString("error").takeIf { it.isNotBlank() }
+    )
 
     fun parseClipboardEvent(json: String): ClipboardEventInfo? = runCatching {
         val o = JSONObject(json)
