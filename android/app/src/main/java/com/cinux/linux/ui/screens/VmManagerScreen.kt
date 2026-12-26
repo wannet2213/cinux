@@ -27,12 +27,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -45,6 +45,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -87,8 +88,12 @@ fun VmManagerScreen(
     activeState: ActiveVmState,
     downloadState: DownloadProgressState,
     storageState: SharedStorageState,
+    recommendedBackend: String,
+    preselectedBaseId: String?,
+    onClearPreselectedBase: () -> Unit,
+    onOpenBaseTab: () -> Unit,
     onRequestStoragePermission: () -> Unit,
-    onCreateVm: (name: String, distroId: String, backend: String, vcpus: Int, memMb: Int, diskMb: Int, cloneBaseImage: Boolean) -> Unit,
+    onCreateVm: (name: String, distroId: String, backend: String, vcpus: Int, memMb: Int, diskMb: Int, cloneBaseImage: Boolean, initMode: String) -> Unit,
     onStartVm: (VmProfileInfo) -> Unit,
     onStopVm: () -> Unit,
     onDeleteVm: (String) -> Unit,
@@ -97,12 +102,20 @@ fun VmManagerScreen(
     onResizeVmDisk: (vmId: String, newSizeMb: Int) -> String?,
     onImportDisk: (String) -> Unit,
     onImportKernel: (String) -> Unit,
-    onBootCatalog: (DistroEntry) -> Unit,
-    onDownloadDistro: (DistroEntry) -> Unit,
+    onOpenUrl: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
+    var dialogInitialBaseId by remember { mutableStateOf<String?>(null) }
     var settingsTarget by remember { mutableStateOf<Pair<VmProfileInfo, Int>?>(null) }
+    var deleteTarget by remember { mutableStateOf<VmProfileInfo?>(null) }
+
+    LaunchedEffect(preselectedBaseId) {
+        if (!preselectedBaseId.isNullOrBlank()) {
+            dialogInitialBaseId = preselectedBaseId
+            showCreateDialog = true
+        }
+    }
 
     Column(
         modifier = modifier
@@ -134,7 +147,10 @@ fun VmManagerScreen(
             }
             Spacer(Modifier.width(12.dp))
             Button(
-                onClick = { showCreateDialog = true },
+                onClick = {
+                    dialogInitialBaseId = null
+                    showCreateDialog = true
+                },
                 shape = RoundedCornerShape(10.dp),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = TerAppColors.Cyan)
@@ -186,41 +202,71 @@ fun VmManagerScreen(
                 )
             }
 
-            items(vms, key = { "vm:${it.id}" }) { vm ->
-                val isRunning = activeState.vmId == vm.id && activeState.status == "running"
-                VmCard(
-                    vm = vm,
-                    isRunning = isRunning,
-                    onStart = { onStartVm(vm) },
-                    onStop = onStopVm,
-                    onDelete = { onDeleteVm(vm.id) },
-                    onToggleNet = { enabled -> onToggleNet(vm.id, enabled) },
-                    onOpenSettings = { tabIdx -> settingsTarget = vm to tabIdx },
-                    onImportDisk = { onImportDisk(vm.id) },
-                    onImportKernel = { onImportKernel(vm.id) }
-                )
-            }
-
-            item(key = "catalog-header") {
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "Katalog Image Resmi ARM64",
-                    color = TerAppColors.TextPrimary,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(Modifier.height(2.dp))
-            }
-
-            items(catalog, key = { "catalog:${it.id}" }) { entry ->
-                DistroCard(
-                    entry = entry,
-                    isDownloading = downloadState.activeLabel != null,
-                    onBoot = { onBootCatalog(entry) },
-                    onDownload = { onDownloadDistro(entry) }
-                )
+            if (vms.isEmpty()) {
+                item(key = "vm-empty") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(TerAppColors.Surface)
+                            .border(1.dp, TerAppColors.Border, RoundedCornerShape(12.dp))
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            "Belum ada VM",
+                            color = TerAppColors.TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            "Buat VM baru dari Base Image yang sudah siap, atau unduh/impor Base Image baru di tab Base.",
+                            color = TerAppColors.TextMuted,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    dialogInitialBaseId = null
+                                    showCreateDialog = true
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = TerAppColors.Cyan),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("+ Buat VM Baru", fontSize = 12.sp, maxLines = 1, softWrap = false)
+                            }
+                            OutlinedButton(
+                                onClick = onOpenBaseTab,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Buka Tab Base", fontSize = 12.sp, maxLines = 1, softWrap = false)
+                            }
+                        }
+                    }
+                }
+            } else {
+                items(vms, key = { "vm:${it.id}" }) { vm ->
+                    val isRunning = activeState.vmId == vm.id && activeState.status == "running"
+                    VmCard(
+                        vm = vm,
+                        isRunning = isRunning,
+                        recommendedBackend = recommendedBackend,
+                        onStart = { onStartVm(vm) },
+                        onStop = onStopVm,
+                        onDelete = { deleteTarget = vm },
+                        onToggleNet = { enabled -> onToggleNet(vm.id, enabled) },
+                        onOpenSettings = { tabIdx -> settingsTarget = vm to tabIdx },
+                        onImportDisk = { onImportDisk(vm.id) },
+                        onImportKernel = { onImportKernel(vm.id) },
+                        onOpenUrl = onOpenUrl
+                    )
+                }
             }
         }
     }
@@ -228,10 +274,17 @@ fun VmManagerScreen(
     if (showCreateDialog) {
         CreateVmDialog(
             catalog = catalog,
-            onDismiss = { showCreateDialog = false },
-            onConfirm = { name, distroId, backend, vcpus, memMb, diskMb, cloneBase ->
+            initialBaseId = dialogInitialBaseId,
+            onDismiss = {
                 showCreateDialog = false
-                onCreateVm(name, distroId, backend, vcpus, memMb, diskMb, cloneBase)
+                dialogInitialBaseId = null
+                onClearPreselectedBase()
+            },
+            onConfirm = { name, distroId, backend, vcpus, memMb, diskMb, cloneBase, initMode ->
+                showCreateDialog = false
+                dialogInitialBaseId = null
+                onClearPreselectedBase()
+                onCreateVm(name, distroId, backend, vcpus, memMb, diskMb, cloneBase, initMode)
             }
         )
     }
@@ -249,6 +302,54 @@ fun VmManagerScreen(
             onResizeDisk = { newMb -> onResizeVmDisk(freshVm.id, newMb) },
             onImportDisk = { onImportDisk(freshVm.id) },
             onImportKernel = { onImportKernel(freshVm.id) }
+        )
+    }
+
+    deleteTarget?.let { target ->
+        val isRunning = activeState.vmId == target.id && activeState.status == "running"
+        val diskDetail = if (target.diskPath.isNotEmpty()) {
+            "File disk ${target.diskPath.substringAfterLast('/')} (${target.diskSizeMb} MiB) akan dihapus permanen."
+        } else {
+            "Hanya profil VM yang dihapus (mode initramfs RAM)."
+        }
+        val bodyText = buildString {
+            append("Yakin ingin menghapus VM \"${target.name}\"?\n\n")
+            if (isRunning) {
+                append("VM ini sedang berjalan dan akan dihentikan terlebih dahulu.\n\n")
+            }
+            append(diskDetail)
+            append("\nBase Image dan folder /sdcard/cinux tidak ikut terhapus.")
+        }
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            containerColor = TerAppColors.Surface,
+            titleContentColor = TerAppColors.TextPrimary,
+            textContentColor = TerAppColors.TextMuted,
+            title = { Text("Hapus VM?", fontWeight = FontWeight.Bold) },
+            text = { Text(bodyText, fontSize = 13.sp, lineHeight = 19.sp) },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) {
+                    Text("Batal", maxLines = 1, softWrap = false)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        deleteTarget = null
+                        onDeleteVm(target.id)
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = TerAppColors.Error)
+                ) {
+                    Text(
+                        "Hapus",
+                        color = TerAppColors.Background,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
         )
     }
 }
@@ -360,13 +461,15 @@ private fun StatChip(label: String) {
 private fun VmCard(
     vm: VmProfileInfo,
     isRunning: Boolean,
+    recommendedBackend: String,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onDelete: () -> Unit,
     onToggleNet: (Boolean) -> Unit,
     onOpenSettings: (Int) -> Unit,
     onImportDisk: () -> Unit,
-    onImportKernel: () -> Unit
+    onImportKernel: () -> Unit,
+    onOpenUrl: (String) -> Unit = {}
 ) {
     Column(
         modifier = Modifier
@@ -472,6 +575,11 @@ private fun VmCard(
             if (vm.sharedFolderEnabled) {
                 StatChip("/sdcard/cinux")
             }
+            if (vm.initMode == "openrc") {
+                StatChip("OpenRC")
+            } else if (vm.initMode == "systemd_fast") {
+                StatChip("systemd")
+            }
             if (vm.isolateHostLoopback) {
                 StatChip("Isolated")
             }
@@ -488,9 +596,13 @@ private fun VmCard(
                 overflow = TextOverflow.Ellipsis
             )
         } else {
+            val effectiveBackend = if (vm.backend == "auto") recommendedBackend else vm.backend
+            val usesBundledUmlKernel = effectiveBackend == "uml_arm64"
+            val kernelLabel = vm.kernelPath?.substringAfterLast('/')
+                ?: if (usesBundledUmlKernel) "UML 7.2 bundled" else "(belum diatur)"
             Text(
-                "Kernel: ${vm.kernelPath ?: if (vm.backend == "uml_arm64") "UML 7.2 bundled" else "(belum diatur)"}",
-                color = if (vm.kernelPath != null || vm.backend == "uml_arm64") TerAppColors.Emerald else TerAppColors.Amber,
+                "Kernel: $kernelLabel",
+                color = if (vm.kernelPath != null || usesBundledUmlKernel) TerAppColors.Emerald else TerAppColors.Amber,
                 fontSize = 11.sp,
                 fontFamily = MonoFont,
                 maxLines = 1,
@@ -512,7 +624,7 @@ private fun VmCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                "Net (umnet + passt)",
+                "Net (Native Rust NAT)",
                 color = TerAppColors.TextMuted,
                 fontSize = 12.sp,
                 fontFamily = MonoFont,
@@ -574,12 +686,17 @@ private fun VmCard(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 portTokens.forEach { token ->
-                    val label = if (token.contains(':')) {
-                        token.replace(':', '→')
-                    } else {
-                        ":$token"
-                    }
-                    PortBadge(label = label, active = vm.netEnabled)
+                    val label = formatForwardBadgeLabel(token)
+                    val hostPort = singleHostPortFromToken(token)
+                    PortBadge(
+                        label = label,
+                        active = vm.netEnabled,
+                        onClick = if (isRunning && vm.netEnabled && hostPort != null) {
+                            { onOpenUrl("http://127.0.0.1:$hostPort") }
+                        } else {
+                            null
+                        }
+                    )
                 }
             }
         }
@@ -627,130 +744,46 @@ private fun VmCard(
 }
 
 @OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun DistroCard(
-    entry: DistroEntry,
-    isDownloading: Boolean,
-    onBoot: () -> Unit,
-    onDownload: () -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(TerAppColors.Surface)
-            .border(
-                1.dp,
-                if (entry.downloaded) TerAppColors.Emerald.copy(alpha = 0.45f) else TerAppColors.Border,
-                RoundedCornerShape(12.dp)
-            )
-            .padding(14.dp)
+private fun defaultInitModeForBase(entry: DistroEntry?): String =
+    if (entry != null &&
+        entry.id != "alpine-uml-instant" &&
+        (entry.id == "alpine-openrc-arm64" ||
+            entry.family.contains("Alpine", ignoreCase = true) ||
+            entry.name.contains("Alpine", ignoreCase = true))
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.Top
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    entry.name,
-                    color = TerAppColors.TextPrimary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(Modifier.height(4.dp))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Text(
-                        "${entry.family} · ${entry.arch}",
-                        color = TerAppColors.Cyan,
-                        fontSize = 11.sp,
-                        fontFamily = MonoFont,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (entry.downloaded) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(4.dp))
-                                .background(TerAppColors.Emerald.copy(alpha = 0.16f))
-                                .border(1.dp, TerAppColors.Emerald.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
-                                .padding(horizontal = 6.dp, vertical = 1.dp)
-                        ) {
-                            Text(
-                                "Terunduh",
-                                color = TerAppColors.Emerald,
-                                fontSize = 10.sp,
-                                fontFamily = MonoFont,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
-                }
-            }
-            if (entry.downloaded || entry.downloadUrl != null) {
-                Spacer(Modifier.width(10.dp))
-                if (entry.downloaded) {
-                    OutlinedButton(
-                        onClick = onBoot,
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
-                    ) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp), tint = TerAppColors.Emerald)
-                        Spacer(Modifier.width(4.dp))
-                        Text("Boot", fontSize = 12.sp, color = TerAppColors.Emerald, maxLines = 1, softWrap = false)
-                    }
-                } else {
-                    OutlinedButton(
-                        onClick = onDownload,
-                        enabled = !isDownloading,
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
-                    ) {
-                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Unduh", fontSize = 12.sp, maxLines = 1, softWrap = false)
-                    }
-                }
-            }
-        }
-        Spacer(Modifier.height(6.dp))
-        Text(entry.notes, color = TerAppColors.TextMuted, fontSize = 11.sp, lineHeight = 16.sp)
+        "openrc"
+    } else {
+        "fast_shell"
     }
-}
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CreateVmDialog(
     catalog: List<DistroEntry>,
+    initialBaseId: String? = null,
     onDismiss: () -> Unit,
-    onConfirm: (String, String, String, Int, Int, Int, Boolean) -> Unit
+    onConfirm: (String, String, String, Int, Int, Int, Boolean, String) -> Unit
 ) {
-    val orderedCatalog = remember(catalog) {
-        catalog.sortedByDescending { it.downloaded }
+    val readyCatalog = remember(catalog) {
+        catalog.filter { it.downloaded }
     }
-    val initialEntry = orderedCatalog.firstOrNull()
-    var name by remember { mutableStateOf(initialEntry?.name?.substringBefore(" (") ?: "Debian ARM64") }
-    var nameEdited by remember { mutableStateOf(false) }
-    var selectedDistro by remember { mutableStateOf(initialEntry?.id ?: "armbian-bookworm-minimal") }
+    val initialEntry = remember(readyCatalog, initialBaseId) {
+        readyCatalog.firstOrNull { it.id == initialBaseId } ?: readyCatalog.firstOrNull()
+    }
+    var name by remember(readyCatalog, initialBaseId) { mutableStateOf(initialEntry?.name?.substringBefore(" (") ?: "") }
+    var nameEdited by remember(readyCatalog, initialBaseId) { mutableStateOf(false) }
+    var selectedDistro by remember(readyCatalog, initialBaseId) { mutableStateOf(initialEntry?.id ?: "") }
     var selectedBackend by remember { mutableStateOf("auto") }
+    var initMode by remember(readyCatalog, initialBaseId) { mutableStateOf(defaultInitModeForBase(initialEntry)) }
     var vcpus by remember { mutableFloatStateOf(2f) }
-    var memMb by remember { mutableFloatStateOf((initialEntry?.defaultMemoryMb ?: 1024L).toFloat().coerceIn(256f, 4096f)) }
-    var diskMb by remember { mutableFloatStateOf((initialEntry?.defaultDiskMb ?: 2048L).toFloat().coerceIn(256f, 8192f)) }
-    var cloneBaseImage by remember { mutableStateOf(initialEntry?.downloaded == true && initialEntry.id != "alpine-uml-instant") }
+    var memMb by remember(readyCatalog, initialBaseId) { mutableFloatStateOf((initialEntry?.defaultMemoryMb ?: 1024L).toFloat().coerceIn(256f, 4096f)) }
+    val initMinDiskMb = maxOf(initialEntry?.defaultDiskMb ?: 2048L, (initialEntry?.sizeBytes ?: 0L) / (1024L * 1024L))
+    var diskMb by remember(readyCatalog, initialBaseId) { mutableFloatStateOf(initMinDiskMb.toFloat().coerceIn(256f, 8192f)) }
 
-    val selectedEntry = orderedCatalog.firstOrNull { it.id == selectedDistro }
-    val canClone = selectedEntry != null &&
-        selectedEntry.downloaded &&
-        selectedEntry.id != "alpine-uml-instant" &&
-        !selectedEntry.localPath.isNullOrBlank() &&
-        selectedEntry.localPath.endsWith(".gz").not()
+    val selectedEntry = readyCatalog.firstOrNull { it.id == selectedDistro }
+    val minDiskForSelected = maxOf(
+        256L,
+        (selectedEntry?.sizeBytes ?: 0L) / (1024L * 1024L)
+    ).toFloat().coerceAtMost(8192f)
 
     val backends = listOf(
         "auto" to "Auto",
@@ -817,50 +850,67 @@ private fun CreateVmDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Text(
-                    "Base Distro (${orderedCatalog.size} tersedia, yang terunduh di atas)",
+                    "Base Distro (${readyCatalog.size} siap digunakan)",
                     color = TerAppColors.TextMuted,
                     fontSize = 11.sp
                 )
-                orderedCatalog.forEach { d ->
-                    val chosen = d.id == selectedDistro
-                    Row(
+                if (readyCatalog.isEmpty()) {
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(8.dp))
-                            .background(if (chosen) TerAppColors.Cyan.copy(alpha = 0.16f) else TerAppColors.SurfaceElevated)
-                            .border(1.dp, if (chosen) TerAppColors.Cyan else TerAppColors.Border, RoundedCornerShape(8.dp))
-                            .clickable {
-                                selectedDistro = d.id
-                                if (!nameEdited) {
-                                    name = d.name.substringBefore(" (")
-                                }
-                                memMb = d.defaultMemoryMb.toFloat().coerceIn(256f, 4096f)
-                                diskMb = d.defaultDiskMb.toFloat().coerceIn(256f, 8192f)
-                                cloneBaseImage = d.downloaded && d.id != "alpine-uml-instant" && d.localPath?.endsWith(".gz") == false
-                            }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                            .background(TerAppColors.SurfaceElevated)
+                            .border(1.dp, TerAppColors.Amber.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                            .padding(12.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                d.name,
-                                color = TerAppColors.TextPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                "${d.family} · ${d.arch}",
-                                color = TerAppColors.TextMuted,
-                                fontSize = 10.sp,
-                                fontFamily = MonoFont,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        if (d.downloaded) {
+                        Text(
+                            "Belum ada image distro yang siap digunakan. Unduh atau impor image terlebih dahulu di tab Base.",
+                            color = TerAppColors.Amber,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
+                        )
+                    }
+                } else {
+                    readyCatalog.forEach { d ->
+                        val chosen = d.id == selectedDistro
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (chosen) TerAppColors.Cyan.copy(alpha = 0.16f) else TerAppColors.SurfaceElevated)
+                                .border(1.dp, if (chosen) TerAppColors.Cyan else TerAppColors.Border, RoundedCornerShape(8.dp))
+                                .clickable {
+                                    selectedDistro = d.id
+                                    initMode = defaultInitModeForBase(d)
+                                    if (!nameEdited) {
+                                        name = d.name.substringBefore(" (")
+                                    }
+                                    memMb = d.defaultMemoryMb.toFloat().coerceIn(256f, 4096f)
+                                    val baseMin = maxOf(d.defaultDiskMb, d.sizeBytes / (1024L * 1024L))
+                                    diskMb = baseMin.toFloat().coerceIn(256f, 8192f)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    d.name,
+                                    color = TerAppColors.TextPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    "${d.family} · ${d.arch}",
+                                    color = TerAppColors.TextMuted,
+                                    fontSize = 10.sp,
+                                    fontFamily = MonoFont,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                             Spacer(Modifier.width(8.dp))
                             Box(
                                 modifier = Modifier
@@ -870,8 +920,12 @@ private fun CreateVmDialog(
                                     .padding(horizontal = 6.dp, vertical = 2.dp)
                             ) {
                                 Text(
-                                    "Terunduh",
-                                    color = TerAppColors.Emerald,
+                                    when {
+                                        d.builtin -> "Bawaan"
+                                        d.custom -> "Custom"
+                                        else -> "Siap"
+                                    },
+                                    color = if (d.custom) TerAppColors.Cyan else TerAppColors.Emerald,
                                     fontSize = 10.sp,
                                     fontFamily = MonoFont,
                                     fontWeight = FontWeight.Bold,
@@ -883,32 +937,33 @@ private fun CreateVmDialog(
                     }
                 }
 
-                if (canClone) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(TerAppColors.SurfaceElevated)
-                            .border(1.dp, TerAppColors.Emerald.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                if (selectedEntry != null && selectedEntry.id != "alpine-uml-instant") {
+                    Text(
+                        "Disk VM dibuat mandiri dari base (hapus base tidak memengaruhi VM).",
+                        color = TerAppColors.TextMuted,
+                        fontSize = 10.sp,
+                        lineHeight = 14.sp
+                    )
+                }
+
+                if (selectedEntry != null &&
+                    selectedEntry.id != "alpine-uml-instant" &&
+                    selectedEntry.id != "debian-12-uml-docker"
+                ) {
+                    Text("Mode Init", color = TerAppColors.TextMuted, fontSize = 11.sp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                            Text(
-                                "Salin dari image terunduh",
-                                color = TerAppColors.TextPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Text(
-                                "ON: membuat salinan disk mandiri siap boot · OFF: disk kosong sparse",
-                                color = TerAppColors.TextMuted,
-                                fontSize = 10.sp,
-                                lineHeight = 14.sp
-                            )
+                        BackendChip("Fast Shell (~1 dtk)", initMode == "fast_shell") {
+                            initMode = "fast_shell"
                         }
-                        Switch(checked = cloneBaseImage, onCheckedChange = { cloneBaseImage = it })
+                        BackendChip("OpenRC (rc-service)", initMode == "openrc") {
+                            initMode = "openrc"
+                        }
+                        BackendChip("Systemd Fast (systemctl)", initMode == "systemd_fast") {
+                            initMode = "systemd_fast"
+                        }
                     }
                 }
 
@@ -924,14 +979,19 @@ private fun CreateVmDialog(
                 Text("vCPU: ${vcpus.toInt()}  ·  RAM: ${memMb.toInt()} MiB", color = TerAppColors.TextPrimary, fontSize = 12.sp, fontFamily = MonoFont)
                 Slider(value = vcpus, onValueChange = { vcpus = it }, valueRange = 1f..8f, steps = 6)
                 Slider(value = memMb, onValueChange = { memMb = it }, valueRange = 256f..4096f, steps = 14)
-                if (selectedDistro != "alpine-uml-instant") {
+                if (selectedEntry != null && selectedEntry.id != "alpine-uml-instant") {
+                    val effectiveDiskMb = diskMb.coerceAtLeast(minDiskForSelected)
                     Text(
-                        if (canClone && cloneBaseImage) "Ukuran Minimum Disk: ${diskMb.toInt()} MiB" else "Sparse Disk: ${diskMb.toInt()} MiB",
+                        "Ukuran Disk Mandiri: ${effectiveDiskMb.toInt()} MiB",
                         color = TerAppColors.TextPrimary,
                         fontSize = 12.sp,
                         fontFamily = MonoFont
                     )
-                    Slider(value = diskMb, onValueChange = { diskMb = it }, valueRange = 256f..8192f, steps = 15)
+                    Slider(
+                        value = effectiveDiskMb,
+                        onValueChange = { diskMb = it.coerceAtLeast(minDiskForSelected) },
+                        valueRange = minDiskForSelected..8192f.coerceAtLeast(minDiskForSelected)
+                    )
                 }
             }
 
@@ -945,16 +1005,23 @@ private fun CreateVmDialog(
                 Spacer(Modifier.width(8.dp))
                 Button(
                     onClick = {
+                        val entry = selectedEntry ?: return@Button
                         onConfirm(
                             name,
-                            selectedDistro,
+                            entry.id,
                             selectedBackend,
                             vcpus.toInt(),
                             memMb.toInt(),
-                            diskMb.toInt(),
-                            canClone && cloneBaseImage
+                            diskMb.coerceAtLeast(minDiskForSelected).toInt(),
+                            entry.id != "alpine-uml-instant",
+                            if (entry.id == "alpine-uml-instant" || entry.id == "debian-12-uml-docker") {
+                                "fast_shell"
+                            } else {
+                                initMode
+                            }
                         )
                     },
+                    enabled = selectedEntry != null,
                     shape = RoundedCornerShape(10.dp)
                 ) { Text("Buat", maxLines = 1, softWrap = false) }
             }
@@ -985,13 +1052,14 @@ private fun BackendChip(label: String, selected: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun PortBadge(label: String, active: Boolean) {
+private fun PortBadge(label: String, active: Boolean, onClick: (() -> Unit)? = null) {
     val tint = if (active) TerAppColors.Cyan else TerAppColors.TextMuted
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(6.dp))
             .background(tint.copy(alpha = if (active) 0.12f else 0.08f))
             .border(1.dp, tint.copy(alpha = if (active) 0.45f else 0.25f), RoundedCornerShape(6.dp))
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 7.dp, vertical = 3.dp)
     ) {
         Text(
@@ -1018,7 +1086,8 @@ private fun VmSettingsDialog(
     onSave: (String) -> String?,
     onResizeDisk: (Int) -> String?,
     onImportDisk: () -> Unit,
-    onImportKernel: () -> Unit
+    onImportKernel: () -> Unit,
+    onOpenUrl: (String) -> Unit = {}
 ) {
     var activeTab by remember(vm.id, initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 3)) }
     var name by remember(vm.id) { mutableStateOf(vm.name) }
@@ -1043,6 +1112,7 @@ private fun VmSettingsDialog(
 
     var cmdline by remember(vm.id) { mutableStateOf(vm.cmdline) }
     var autoBootstrap by remember(vm.id) { mutableStateOf(vm.autoBootstrap) }
+    var initMode by remember(vm.id) { mutableStateOf(vm.initMode) }
     var clearKernel by remember(vm.id) { mutableStateOf(false) }
     var clearInitrd by remember(vm.id) { mutableStateOf(false) }
 
@@ -1309,8 +1379,12 @@ private fun VmSettingsDialog(
                         }
                     }
                     2 -> {
+                        var quickTarget by remember(vm.id) { mutableStateOf("") }
+                        var quickHostPort by remember(vm.id, portsText) {
+                            mutableStateOf(suggestFreeHostPort(currentTokens, null))
+                        }
                         SettingSwitchRow(
-                            title = "Aktifkan Network (umnet + passt)",
+                            title = "Aktifkan Network (Native Rust NAT)",
                             subtitle = "MATI: mode offline sepenuhnya",
                             checked = netEnabled,
                             onCheckedChange = { netEnabled = it }
@@ -1383,13 +1457,64 @@ private fun VmSettingsDialog(
                                 )
                             }
                         }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = quickTarget,
+                                onValueChange = { raw ->
+                                    quickTarget = raw
+                                    errorMsg = null
+                                    val cleaned = raw.trim().removePrefix("http://").removePrefix("https://").substringBefore('/')
+                                    val tp = if (cleaned.contains(':')) cleaned.substringAfter(':').trim().toIntOrNull() else cleaned.trim().toIntOrNull()
+                                    if (tp != null && tp in 1..65535) {
+                                        quickHostPort = suggestFreeHostPort(currentTokens, tp)
+                                    }
+                                },
+                                label = { Text("IP:Port / Port") },
+                                placeholder = { Text("100.85.49.109:3000") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1.4f)
+                            )
+                            OutlinedTextField(
+                                value = quickHostPort,
+                                onValueChange = { quickHostPort = it; errorMsg = null },
+                                label = { Text("Port HP") },
+                                singleLine = true,
+                                modifier = Modifier.weight(0.75f)
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    val (tok, err) = buildForwardRuleToken(quickTarget, quickHostPort)
+                                    if (err != null || tok == null) {
+                                        errorMsg = err
+                                    } else {
+                                        portsText = (currentTokens + tok).joinToString(",")
+                                        quickTarget = ""
+                                        errorMsg = null
+                                    }
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+                            ) {
+                                Text("+ Tambah", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                            }
+                        }
                         OutlinedTextField(
                             value = portsText,
                             onValueChange = { portsText = it; errorMsg = null },
                             label = { Text("Daftar Port TCP") },
-                            placeholder = { Text("3000,5173,8000,8080,8081:80") },
+                            placeholder = { Text("3000,8081:100.85.49.109:3000") },
                             maxLines = 2,
                             modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            "Format: port, portHP:portVM, atau portHP:IP:port (mis. 8081:100.85.49.109:3000). Perubahan port forward langsung aktif tanpa restart VM.",
+                            color = TerAppColors.TextMuted,
+                            fontSize = 10.sp,
+                            lineHeight = 14.sp
                         )
                         SettingSwitchRow(
                             title = "Akses dari LAN Wi-Fi (0.0.0.0)",
@@ -1457,6 +1582,31 @@ private fun VmSettingsDialog(
                                 BackendChip(preset, cmdline.contains(preset)) { applyInitPreset(preset) }
                             }
                         }
+                        Text("Mode Init", color = TerAppColors.TextMuted, fontSize = 11.sp)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            BackendChip("Fast Shell", initMode == "fast_shell") {
+                                initMode = "fast_shell"
+                            }
+                            BackendChip("OpenRC", initMode == "openrc") {
+                                initMode = "openrc"
+                            }
+                            BackendChip("Systemd Fast", initMode == "systemd_fast") {
+                                initMode = "systemd_fast"
+                            }
+                        }
+                        Text(
+                            when (initMode) {
+                                "openrc" -> "PID 1 init + OpenRC asli (rc-service, rc-status, rc-update) dengan auto-mount vec0, /sdcard/cinux & resize2fs."
+                                "systemd_fast" -> "PID 1 systemd asli (systemctl & journalctl) + optimasi boot cepat, journal RAM, vec0, /sdcard/cinux & auto-login root."
+                                else -> "Boot ~1 detik tanpa init manager (paling ringan)."
+                            },
+                            color = TerAppColors.TextMuted,
+                            fontSize = 10.sp,
+                            lineHeight = 14.sp
+                        )
                         SettingSwitchRow(
                             title = "Auto-Bootstrap (Net, DNS & TTY)",
                             subtitle = "Otomatis mount /proc, /sys, /dev/pts, konfigurasi vec0, DNS, dan setsid /dev/tty0 saat boot",
@@ -1504,6 +1654,7 @@ private fun VmSettingsDialog(
                             put("disk_readonly", diskReadonly)
                             put("shared_folder_enabled", sharedFolder)
                             put("auto_bootstrap", autoBootstrap)
+                            put("init_mode", initMode)
                             put("extra_env", extraEnv)
                             put("startup_cmd", startupCmd)
                             if (clearKernel) put("clear_kernel", true)

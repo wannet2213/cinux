@@ -46,6 +46,10 @@ android {
             useLegacyPackaging = true
         }
     }
+
+    androidResources {
+        noCompress += listOf("xz")
+    }
 }
 
 dependencies {

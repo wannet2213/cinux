@@ -6,9 +6,10 @@ pub mod session;
 
 pub use config::{
     build_umnet_fwd_spec, builtin_distro_catalog, default_dns_servers, default_gateway_ip,
-    default_guest_ip, default_hostname, default_mac_address, default_port_forwards,
-    normalize_dns_servers, normalize_extra_env, normalize_port_forwards, parse_port_forward_rules,
-    validate_hostname, validate_ipv4, validate_mac_address, BackendKind, DistroCatalogEntry,
+    default_guest_ip, default_hostname, default_init_mode, default_init_mode_for_distro,
+    default_mac_address, default_port_forwards, normalize_dns_servers, normalize_extra_env,
+    normalize_init_mode, normalize_port_forwards, parse_port_forward_rules, validate_hostname,
+    validate_ipv4, validate_mac_address, BackendKind, CustomBaseEntry, DistroCatalogEntry,
     PortForwardRule, VmProfile, VmSettingsUpdate,
 };
 pub use probe::{DeviceProbe, ProbeInput};
@@ -62,6 +63,7 @@ mod tests {
             disk_readonly: false,
             shared_folder_enabled: false,
             auto_bootstrap: true,
+            init_mode: default_init_mode(),
             extra_env: String::new(),
             startup_cmd: String::new(),
             created_at_epoch: 0,
@@ -166,8 +168,9 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(prog2.ends_with("libuml_umnet.so"));
-        assert!(args2.contains(&"--passt".to_string()));
+        assert!(prog2.ends_with("libuml_kernel.so"));
+        assert!(args2.contains(&"vec0:transport=fd,fd=3,mac=02:00:00:00:00:01".to_string()));
+        assert!(!args2.contains(&"--passt".to_string()));
         assert!(args2.contains(&"root=/dev/ubda".to_string()));
         assert!(args2.contains(&"init=/umarm-init".to_string()));
         assert!(!args2.iter().any(|a| a.starts_with("ubd1r=")));
@@ -200,6 +203,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let initrd = dir.path().join("initramfs.cpio.gz");
         std::fs::write(&initrd, b"dummy").unwrap();
+        let images_dir = dir.path().join("images");
+        std::fs::create_dir_all(&images_dir).unwrap();
+        let base_raw = images_dir.join("debian-12-nocloud-arm64.raw");
+        let f = std::fs::File::create(&base_raw).unwrap();
+        f.set_len(16 * 1024 * 1024).unwrap();
+        drop(f);
+        let mut f = std::fs::OpenOptions::new().write(true).open(&base_raw).unwrap();
+        f.seek(SeekFrom::Start(512)).unwrap();
+        f.write_all(b"EFI PART").unwrap();
+        drop(f);
+
         let rt = TerAppRuntime::init(
             dir.path().to_path_buf(),
             test_probe_input("/nonexistent"),
@@ -215,10 +229,11 @@ mod tests {
                 2,
                 512,
                 64,
-                false,
+                true,
             )
             .unwrap();
         assert_eq!(created.memory_mb, 512);
+        assert!(created.disk_path.starts_with(dir.path().join("disks").to_string_lossy().as_ref()));
 
         let reloaded = VmProfile::load_all(dir.path());
         assert!(reloaded.iter().any(|v| v.id == created.id));
@@ -257,16 +272,13 @@ mod tests {
             None,
         );
 
-        let expected_disk = dir.path().join("disks").join("debian-13-nocloud-arm64.raw");
-        assert!(expected_disk.exists(), "raw image should migrate to disks/");
+        let expected_base = dir.path().join("images").join("debian-13-nocloud-arm64.raw");
+        assert!(expected_base.exists(), "raw image should migrate to images/");
         assert!(!raw_path.exists(), "source file in downloads/ should be moved");
-
-        let vm = rt
-            .list_vms()
-            .into_iter()
-            .find(|v| v.id == "debian-13-nocloud-arm64")
-            .expect("auto-registered debian-13 VM profile");
-        assert_eq!(vm.disk_path, expected_disk.to_string_lossy());
+        assert!(
+            rt.list_vms().is_empty(),
+            "migrating a downloaded base must NOT auto-create a VM"
+        );
 
         let cat = rt
             .distro_catalog()
@@ -274,7 +286,21 @@ mod tests {
             .find(|c| c.id == "debian-13-nocloud-arm64")
             .unwrap();
         assert!(cat.downloaded);
-        assert_eq!(cat.local_path.as_deref(), Some(expected_disk.to_string_lossy().as_ref()));
+        assert_eq!(cat.local_path.as_deref(), Some(expected_base.to_string_lossy().as_ref()));
+
+        let vm = rt
+            .create_vm(
+                "Debian 13 Lab",
+                "debian-13-nocloud-arm64",
+                BackendKind::UmlArm64,
+                1,
+                1024,
+                64,
+                true,
+            )
+            .unwrap();
+        assert!(vm.disk_path.starts_with(dir.path().join("disks").to_string_lossy().as_ref()));
+        assert_ne!(vm.disk_path, expected_base.to_string_lossy());
 
         let (_, args, _) = build_uml_invocation(
             &vm,
@@ -290,15 +316,35 @@ mod tests {
 
     #[test]
     fn port_forward_validation_and_normalization() {
+        use crate::config::expand_port_forward_entries;
+        use std::net::Ipv4Addr;
+
         assert_eq!(normalize_port_forwards("").unwrap(), "");
         assert_eq!(normalize_port_forwards(" , ").unwrap(), "");
         assert_eq!(
-            normalize_port_forwards("3000, 8080:80, 3000, 3001-3003, 9000-9002:4000-4002").unwrap(),
-            "3000,8080:80,3001-3003,9000-9002:4000-4002"
+            normalize_port_forwards("3000, 8080:80, 3000, 3001-3003, 9000-9002:4000-4002, 8085:100.85.49.109:3000").unwrap(),
+            "3000,8080:80,3001-3003,9000-9002:4000-4002,8085:100.85.49.109:3000"
+        );
+        let expanded = expand_port_forward_entries("3000, 8085:100.85.49.109:3000, 4000-4001:80-81");
+        assert_eq!(
+            expanded,
+            vec![
+                (3000, None, 3000),
+                (8085, Some(Ipv4Addr::new(100, 85, 49, 109)), 3000),
+                (4000, None, 80),
+                (4001, None, 81),
+            ]
         );
 
         let err_low = normalize_port_forwards("80").unwrap_err();
         assert!(err_low.contains("1024") && err_low.contains("8080:80"), "{err_low}");
+        assert!(normalize_port_forwards("80:100.85.49.109:3000").is_err());
+        assert!(normalize_port_forwards("8085:224.0.0.1:3000").is_err());
+        assert!(normalize_port_forwards("8085:0.0.0.0:3000").is_err());
+        assert!(normalize_port_forwards("8085:255.255.255.255:3000").is_err());
+        assert!(normalize_port_forwards("8085:100.85.49.109:0").is_err());
+        assert!(normalize_port_forwards("8085:3000,8085:100.85.49.109:3000").is_err());
+        assert!(normalize_port_forwards("3000,3000-3002").is_err());
         assert!(normalize_port_forwards("0").is_err());
         assert!(normalize_port_forwards("8080:0").is_err());
         assert!(normalize_port_forwards("abc").is_err());
@@ -342,30 +388,38 @@ mod tests {
             None,
         )
         .unwrap();
-        let fwd_idx = args_local.iter().position(|a| a == "--fwd").unwrap();
-        assert_eq!(args_local[fwd_idx + 1], "127.0.0.1/3000,5173,8000,8080");
+        assert!(args_local.contains(&"vec0:transport=fd,fd=3,mac=02:00:00:00:00:01".to_string()));
+        let cfg_local = crate::backend::uml_net::UmlNetConfig::from_profile(&vm);
+        assert_eq!(
+            cfg_local.port_forwards,
+            vec![
+                crate::backend::uml_net::ForwardTarget { host_port: 3000, target_ip: None, target_port: 3000 },
+                crate::backend::uml_net::ForwardTarget { host_port: 5173, target_ip: None, target_port: 5173 },
+                crate::backend::uml_net::ForwardTarget { host_port: 8000, target_ip: None, target_port: 8000 },
+                crate::backend::uml_net::ForwardTarget { host_port: 8080, target_ip: None, target_port: 8080 },
+            ]
+        );
+        assert!(!cfg_local.lan_expose);
 
-        vm.port_forwards = "8080:80".into();
+        vm.port_forwards = "8080:80,8085:100.85.49.109:3000".into();
         vm.lan_expose = true;
-        let (_, args_lan, _) = build_uml_invocation(
-            &vm,
-            &lib_dir.to_string_lossy(),
-            &data_dir.to_string_lossy(),
-            None,
-        )
-        .unwrap();
-        let fwd_idx_lan = args_lan.iter().position(|a| a == "--fwd").unwrap();
-        assert_eq!(args_lan[fwd_idx_lan + 1], "0.0.0.0/8080:80");
+        let cfg_lan = crate::backend::uml_net::UmlNetConfig::from_profile(&vm);
+        assert_eq!(
+            cfg_lan.port_forwards,
+            vec![
+                crate::backend::uml_net::ForwardTarget { host_port: 8080, target_ip: None, target_port: 80 },
+                crate::backend::uml_net::ForwardTarget {
+                    host_port: 8085,
+                    target_ip: Some(std::net::Ipv4Addr::new(100, 85, 49, 109)),
+                    target_port: 3000,
+                },
+            ]
+        );
+        assert!(cfg_lan.lan_expose);
 
         vm.port_forwards.clear();
-        let (_, args_none, _) = build_uml_invocation(
-            &vm,
-            &lib_dir.to_string_lossy(),
-            &data_dir.to_string_lossy(),
-            None,
-        )
-        .unwrap();
-        assert!(!args_none.iter().any(|a| a == "--fwd"));
+        let cfg_none = crate::backend::uml_net::UmlNetConfig::from_profile(&vm);
+        assert!(cfg_none.port_forwards.is_empty());
     }
 
     #[test]
@@ -588,6 +642,17 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let shared_dir = dir.path().join("ext_cinux");
+        let images_dir = dir.path().join("images");
+        std::fs::create_dir_all(&images_dir).unwrap();
+        let base_raw = images_dir.join("debian-13-nocloud-arm64.raw");
+        let f = std::fs::File::create(&base_raw).unwrap();
+        f.set_len(16 * 1024 * 1024).unwrap();
+        drop(f);
+        let mut f = std::fs::OpenOptions::new().write(true).open(&base_raw).unwrap();
+        f.seek(SeekFrom::Start(512)).unwrap();
+        f.write_all(b"EFI PART").unwrap();
+        drop(f);
+
         let rt = TerAppRuntime::init(
             dir.path().to_path_buf(),
             test_probe_input("/nonexistent"),
@@ -602,7 +667,7 @@ mod tests {
                 2,
                 1024,
                 64,
-                false,
+                true,
             )
             .unwrap();
 
@@ -692,18 +757,20 @@ mod tests {
 
         let shared_dir = dir.path().join("cinux_shared");
         std::fs::create_dir_all(&shared_dir).unwrap();
-        let (_, args, _) = build_uml_invocation(
+        let (prog, args, _) = build_uml_invocation(
             &vm,
             &lib_dir.to_string_lossy(),
             &data_dir.to_string_lossy(),
             Some(&shared_dir),
         )
         .unwrap();
-        assert!(args.contains(&"--addr".to_string()) && args.contains(&"10.0.4.15".to_string()));
-        assert!(args.contains(&"--gw".to_string()) && args.contains(&"10.0.4.2".to_string()));
-        assert!(args.contains(&"--mac".to_string()) && args.contains(&"02:aa:bb:cc:dd:ee".to_string()));
-        assert!(args.contains(&"--dns".to_string()) && args.contains(&"9.9.9.9".to_string()));
-        assert!(args.contains(&"--isolate-loopback".to_string()));
+        assert!(prog.ends_with("libuml_kernel.so"));
+        assert!(args.contains(&"vec0:transport=fd,fd=3,mac=02:aa:bb:cc:dd:ee".to_string()));
+        let net_cfg = crate::backend::uml_net::UmlNetConfig::from_profile(&vm);
+        assert_eq!(net_cfg.guest_ip, std::net::Ipv4Addr::new(10, 0, 4, 15));
+        assert_eq!(net_cfg.gateway_ip, std::net::Ipv4Addr::new(10, 0, 4, 2));
+        assert_eq!(net_cfg.guest_mac, [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+        assert!(net_cfg.isolate_host_loopback);
         assert!(args.contains(&"ro".to_string()));
         assert!(!args.contains(&"rw".to_string()));
         assert!(args.contains(&format!("hostfs={}", shared_dir.to_string_lossy())));
@@ -758,9 +825,9 @@ mod tests {
     #[test]
     fn create_vm_clones_downloaded_base_image() {
         let dir = tempfile::tempdir().unwrap();
-        let disks_dir = dir.path().join("disks");
-        std::fs::create_dir_all(&disks_dir).unwrap();
-        let base_raw = disks_dir.join("debian-13-nocloud-arm64.raw");
+        let images_dir = dir.path().join("images");
+        std::fs::create_dir_all(&images_dir).unwrap();
+        let base_raw = images_dir.join("debian-13-nocloud-arm64.raw");
         let f = std::fs::File::create(&base_raw).unwrap();
         f.set_len(16 * 1024 * 1024).unwrap();
         drop(f);
@@ -879,5 +946,1409 @@ mod tests {
         }
         proc.stop();
         assert!(out.contains("CTTY_OK"), "child failed TIOCSCTTY, output: {out:?}");
+    }
+
+    fn write_test_ext4_image(path: &std::path::Path) {
+        let f = std::fs::File::create(path).unwrap();
+        f.set_len(16 * 1024 * 1024).unwrap();
+        drop(f);
+        let mut f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.seek(SeekFrom::Start(1024 + 0x38)).unwrap();
+        f.write_all(&0xEF53u16.to_le_bytes()).unwrap();
+    }
+
+    #[test]
+    fn bundled_alpine_remains_ready_in_catalog_after_vm_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let raw_ext4 = cache_dir.join("alpine-openrc-arm64.ext4");
+        write_test_ext4_image(&raw_ext4);
+        let xz_status = std::process::Command::new("xz")
+            .args(["-1", "-f", &raw_ext4.to_string_lossy()])
+            .status()
+            .unwrap();
+        assert!(xz_status.success());
+        let staged_xz = cache_dir.join("alpine-openrc-arm64.ext4.xz");
+        assert!(staged_xz.exists());
+
+        let rt = TerAppRuntime::init(
+            dir.path().to_path_buf(),
+            test_probe_input("/nonexistent"),
+            Some(staged_xz.to_string_lossy().into_owned()),
+        );
+        assert!(!staged_xz.exists(), "staged cache .xz should be cleaned after extract");
+        let base_disk = dir.path().join("images").join("alpine-openrc-arm64.ext4");
+        assert!(base_disk.exists());
+        assert_eq!(inspect_disk(&base_disk).format, "ext4");
+
+        let vm = rt
+            .list_vms()
+            .into_iter()
+            .find(|v| v.id == "alpine-openrc-default")
+            .expect("default alpine openrc VM should exist");
+        assert_eq!(vm.distro_id, "alpine-openrc-arm64");
+        assert_eq!(vm.init_mode, "openrc");
+        assert!(vm.net_enabled);
+        assert!(vm.disk_path.contains("/disks/"));
+
+        rt.delete_vm("alpine-openrc-default").unwrap();
+        assert!(!rt.list_vms().iter().any(|v| v.id == "alpine-openrc-default"));
+        assert!(base_disk.exists(), "deleting VM must preserve bundled base disk");
+        assert!(rt.delete_base_image("alpine-openrc-arm64").is_err());
+
+        let alpine = rt
+            .distro_catalog()
+            .into_iter()
+            .find(|c| c.id == "alpine-openrc-arm64")
+            .unwrap();
+        assert!(alpine.downloaded && alpine.builtin);
+        assert_eq!(alpine.disk_format, "ext4");
+        assert_eq!(
+            alpine.local_path.as_deref(),
+            Some(base_disk.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn first_launch_creates_only_alpine_and_reinit_stays_empty_after_delete_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let raw_ext4 = src_dir.join("alpine-openrc-arm64.ext4");
+        write_test_ext4_image(&raw_ext4);
+
+        let rt1 = TerAppRuntime::init(
+            dir.path().to_path_buf(),
+            test_probe_input("/nonexistent"),
+            Some(raw_ext4.to_string_lossy().into_owned()),
+        );
+        let vms1 = rt1.list_vms();
+        assert_eq!(vms1.len(), 1);
+        assert_eq!(vms1[0].id, "alpine-openrc-default");
+        assert_eq!(vms1[0].init_mode, "openrc");
+        assert!(vms1[0].net_enabled);
+        assert!(vms1[0].disk_size_mb >= 1024);
+        assert!(VmProfile::store_path(dir.path()).exists());
+
+        rt1.delete_vm("alpine-openrc-default").unwrap();
+        assert!(rt1.list_vms().is_empty());
+        drop(rt1);
+
+        let rt2 = TerAppRuntime::init(
+            dir.path().to_path_buf(),
+            test_probe_input("/nonexistent"),
+            Some(raw_ext4.to_string_lossy().into_owned()),
+        );
+        assert!(rt2.list_vms().is_empty(), "re-init must stay empty after deleting all VMs");
+        let alpine = rt2
+            .distro_catalog()
+            .into_iter()
+            .find(|c| c.id == "alpine-openrc-arm64")
+            .unwrap();
+        assert!(alpine.downloaded && alpine.builtin);
+    }
+
+    #[test]
+    fn base_image_and_vm_lifecycles_are_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = TerAppRuntime::init(
+            dir.path().to_path_buf(),
+            test_probe_input("/nonexistent"),
+            None,
+        );
+        let dl_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let dl_raw = dl_dir.join("debian-13-nocloud-arm64.raw");
+        let f = std::fs::File::create(&dl_raw).unwrap();
+        f.set_len(16 * 1024 * 1024).unwrap();
+        drop(f);
+        let mut f = std::fs::OpenOptions::new().write(true).open(&dl_raw).unwrap();
+        f.seek(SeekFrom::Start(512)).unwrap();
+        f.write_all(b"EFI PART").unwrap();
+        drop(f);
+
+        let registered = rt
+            .register_base_image("debian-13-nocloud-arm64", &dl_raw.to_string_lossy())
+            .unwrap();
+        assert!(registered.downloaded);
+        let base_path = std::path::PathBuf::from(registered.local_path.unwrap());
+        assert!(base_path.starts_with(dir.path().join("images")));
+        assert!(rt.list_vms().is_empty(), "registering base must not create VM");
+
+        let vm1 = rt
+            .create_vm("Deb 1", "debian-13-nocloud-arm64", BackendKind::UmlArm64, 1, 1024, 64, true)
+            .unwrap();
+        let vm1_disk = std::path::PathBuf::from(&vm1.disk_path);
+        assert!(vm1_disk.exists());
+
+        rt.delete_vm(&vm1.id).unwrap();
+        assert!(!vm1_disk.exists());
+        assert!(base_path.exists(), "deleting VM must NOT delete base image");
+
+        let vm2 = rt
+            .create_vm("Deb 2", "debian-13-nocloud-arm64", BackendKind::UmlArm64, 1, 1024, 64, true)
+            .unwrap();
+        let vm2_disk = std::path::PathBuf::from(&vm2.disk_path);
+        assert!(vm2_disk.exists());
+
+        rt.delete_base_image("debian-13-nocloud-arm64").unwrap();
+        assert!(!base_path.exists());
+        assert!(vm2_disk.exists(), "deleting base image must NOT delete VM disk");
+        assert_eq!(inspect_disk(&vm2_disk).format, "GPT (raw)");
+        assert!(rt.list_vms().iter().any(|v| v.id == vm2.id));
+    }
+
+    #[test]
+    fn custom_base_import_create_vm_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_file = dir.path().join("armbian-uefi.raw");
+        let f = std::fs::File::create(&src_file).unwrap();
+        f.set_len(2 * 1024 * 1024).unwrap();
+        drop(f);
+        let mut f = std::fs::OpenOptions::new().write(true).open(&src_file).unwrap();
+        f.seek(SeekFrom::Start(512)).unwrap();
+        f.write_all(b"EFI PART").unwrap();
+        drop(f);
+
+        let rt = TerAppRuntime::init(
+            dir.path().to_path_buf(),
+            test_probe_input("/nonexistent"),
+            None,
+        );
+        let imported = rt
+            .import_custom_base("Armbian Bookworm Custom", &src_file.to_string_lossy())
+            .unwrap();
+        assert!(imported.downloaded && imported.custom);
+        let base_path = std::path::PathBuf::from(imported.local_path.unwrap());
+        assert!(base_path.exists());
+        assert!(!CustomBaseEntry::load_all(&dir.path().join("images")).is_empty());
+
+        let vm = rt
+            .create_vm("My Armbian", &imported.id, BackendKind::UmlArm64, 1, 1024, 64, true)
+            .unwrap();
+        let vm_disk = std::path::PathBuf::from(&vm.disk_path);
+        assert!(vm_disk.exists());
+
+        rt.delete_base_image(&imported.id).unwrap();
+        assert!(!base_path.exists());
+        assert!(CustomBaseEntry::load_all(&dir.path().join("images")).is_empty());
+        assert!(vm_disk.exists());
+        assert_eq!(inspect_disk(&vm_disk).format, "GPT (raw)");
+    }
+
+    #[test]
+    fn sparse_copy_file_preserves_bytes_and_zero_holes() {
+        use crate::disk::sparse_copy_file;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.raw");
+        let dst = dir.path().join("dst.raw");
+        let mut data = vec![0u8; 64 * 1024 * 4 + 123];
+        data[5..12].copy_from_slice(b"HEADER!");
+        data[64 * 1024 * 2 + 100..64 * 1024 * 2 + 106].copy_from_slice(b"MIDDLE");
+        std::fs::write(&src, &data).unwrap();
+
+        let info = sparse_copy_file(&src, &dst).unwrap();
+        assert_eq!(info.size_bytes, data.len() as u64);
+        assert_eq!(std::fs::read(&dst).unwrap(), data);
+    }
+
+    #[test]
+    fn xz_base_import_auto_decompresses_and_detects_gpt_partition_2() {
+        use lzma_rust2::{XzOptions, XzWriter};
+        let dir = tempfile::tempdir().unwrap();
+        let lib_dir = dir.path().join("libs");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::write(lib_dir.join("libuml_kernel.so"), b"stub").unwrap();
+        std::fs::write(lib_dir.join("libuml_stub.so"), b"stub").unwrap();
+
+        let mut img = vec![0u8; 2 * 1024 * 1024];
+        // Minimal GPT header at LBA 1 (offset 512)
+        img[512..520].copy_from_slice(b"EFI PART");
+        img[512 + 72..512 + 80].copy_from_slice(&2u64.to_le_bytes()); // partition_entries_lba
+        img[512 + 80..512 + 84].copy_from_slice(&128u32.to_le_bytes()); // num_entries
+        img[512 + 84..512 + 88].copy_from_slice(&128u32.to_le_bytes()); // entry_size
+
+        // Partition 1 (EFI, non-ext4) at LBA 64..127
+        let e1 = 1024;
+        img[e1..e1 + 16].fill(1);
+        img[e1 + 32..e1 + 40].copy_from_slice(&64u64.to_le_bytes());
+        img[e1 + 40..e1 + 48].copy_from_slice(&127u64.to_le_bytes());
+
+        // Partition 2 (ext4 rootfs) at LBA 128..4095
+        let e2 = 1024 + 128;
+        img[e2..e2 + 16].fill(2);
+        img[e2 + 32..e2 + 40].copy_from_slice(&128u64.to_le_bytes());
+        img[e2 + 40..e2 + 48].copy_from_slice(&4095u64.to_le_bytes());
+        let p2_off = 128usize * 512;
+        img[p2_off + 1024 + 0x38..p2_off + 1024 + 0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+
+        let xz_path = dir.path().join("armbian-uefi.img.xz");
+        let xz_file = std::fs::File::create(&xz_path).unwrap();
+        let mut writer = XzWriter::new(xz_file, XzOptions::with_preset(1)).unwrap();
+        writer.write_all(&img).unwrap();
+        let _ = writer.finish().unwrap();
+
+        let rt = TerAppRuntime::init(
+            dir.path().to_path_buf(),
+            test_probe_input(&lib_dir.to_string_lossy()),
+            None,
+        );
+        let imported = rt
+            .import_custom_base("Armbian UEFI", &xz_path.to_string_lossy())
+            .unwrap();
+        let base_path = std::path::PathBuf::from(imported.local_path.unwrap());
+        let info = inspect_disk(&base_path);
+        assert_eq!(info.format, "GPT (raw)");
+        assert_eq!(info.root_partition, Some(2));
+        assert_eq!(info.size_bytes, img.len() as u64);
+
+        let vm = rt
+            .create_vm("Armbian", &imported.id, BackendKind::UmlArm64, 1, 1024, 64, true)
+            .unwrap();
+        let (_, args, _) = build_uml_invocation(
+            &vm,
+            &lib_dir.to_string_lossy(),
+            &dir.path().to_string_lossy(),
+            None,
+        )
+        .unwrap();
+        assert!(args.contains(&"root=/dev/ubda2".to_string()), "args={args:?}");
+        assert!(args.contains(&"init=/bin/bash".to_string()), "args={args:?}");
+    }
+
+    #[test]
+    fn qcow2_import_is_rejected_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let qcow_path = dir.path().join("bad.qcow2");
+        let mut data = vec![0u8; 2 * 1024 * 1024];
+        data[0..4].copy_from_slice(b"QFI\xfb");
+        std::fs::write(&qcow_path, data).unwrap();
+
+        let rt = TerAppRuntime::init(
+            dir.path().to_path_buf(),
+            test_probe_input("/nonexistent"),
+            None,
+        );
+        let err = rt
+            .import_custom_base("Bad QCOW2", &qcow_path.to_string_lossy())
+            .unwrap_err();
+        assert!(err.contains("QCOW2"), "unexpected error: {err}");
+        assert!(CustomBaseEntry::load_all(&dir.path().join("images")).is_empty());
+    }
+
+    #[test]
+    fn systemd_fast_mode_generates_valid_shell_and_optimizations() {
+        use crate::backend::uml::{build_uml_invocation, generate_uml_boot_script};
+        assert_eq!(normalize_init_mode("").unwrap(), "fast_shell");
+        assert_eq!(normalize_init_mode("bash").unwrap(), "fast_shell");
+        assert_eq!(normalize_init_mode("systemd").unwrap(), "systemd_fast");
+        assert_eq!(normalize_init_mode("systemd_fast").unwrap(), "systemd_fast");
+        assert_eq!(normalize_init_mode("openrc").unwrap(), "openrc");
+        assert_eq!(normalize_init_mode("openrc_fast").unwrap(), "openrc");
+        assert_eq!(normalize_init_mode("rc").unwrap(), "openrc");
+        assert!(normalize_init_mode("runit").is_err());
+        assert_eq!(default_init_mode_for_distro("alpine-openrc-arm64"), "openrc");
+        assert_eq!(default_init_mode_for_distro("alpine-custom"), "openrc");
+        assert_eq!(default_init_mode_for_distro("alpine-uml-instant"), "fast_shell");
+        assert_eq!(default_init_mode_for_distro("debian-13-nocloud-arm64"), "fast_shell");
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib_dir = dir.path().join("libs");
+        let images_dir = dir.path().join("images");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::create_dir_all(&images_dir).unwrap();
+        std::fs::write(lib_dir.join("libuml_kernel.so"), b"stub").unwrap();
+        std::fs::write(lib_dir.join("libuml_stub.so"), b"stub").unwrap();
+
+        let base_raw = images_dir.join("debian-13-nocloud-arm64.raw");
+        let f = std::fs::File::create(&base_raw).unwrap();
+        f.set_len(16 * 1024 * 1024).unwrap();
+        drop(f);
+        let mut f = std::fs::OpenOptions::new().write(true).open(&base_raw).unwrap();
+        f.seek(SeekFrom::Start(512)).unwrap();
+        f.write_all(b"EFI PART").unwrap();
+        drop(f);
+
+        let rt = TerAppRuntime::init(
+            dir.path().to_path_buf(),
+            test_probe_input(&lib_dir.to_string_lossy()),
+            None,
+        );
+        let vm = rt
+            .create_vm("Deb SD", "debian-13-nocloud-arm64", BackendKind::UmlArm64, 1, 1024, 64, true)
+            .unwrap();
+        let updated = rt
+            .update_vm_settings(
+                &vm.id,
+                VmSettingsUpdate {
+                    init_mode: Some("systemd_fast".into()),
+                    cmdline: Some("init=/sbin/init".into()),
+                    shared_folder_enabled: Some(true),
+                    extra_env: Some("FOO=bar".into()),
+                    startup_cmd: Some("echo SD_READY".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.init_mode, "systemd_fast");
+
+        let (_, args, _) = build_uml_invocation(
+            &updated,
+            &lib_dir.to_string_lossy(),
+            &dir.path().to_string_lossy(),
+            None,
+        )
+        .unwrap();
+        assert!(args.contains(&"init=/bin/bash".to_string()), "args={args:?}");
+        assert!(args.iter().any(|a| a.starts_with("ubd1r=") && a.ends_with("uml_boot/boot.img")));
+
+        let sd_script = generate_uml_boot_script(&updated, true, true, 80, 24);
+        assert!(sd_script.contains("Storage=volatile"));
+        assert!(sd_script.contains("DefaultTimeoutStartSec=10s"));
+        assert!(sd_script.contains("DefaultDeviceTimeoutSec=10s"));
+        assert!(sd_script.contains("10-cinux-vec0.network"));
+        assert!(sd_script.contains("systemd-gpt-auto-generator"));
+        assert!(sd_script.contains("60-cinux-ubd.rules"));
+        assert!(sd_script.contains("/etc/fstab.cinux.orig"));
+        assert!(sd_script.contains("cinux-disabled"));
+        assert!(sd_script.contains("rm -f /root/.not_logged_in_yet"));
+        assert!(sd_script.contains("cinux-setup.service"));
+        assert!(sd_script.contains("cinux-console.service"));
+        assert!(sd_script.contains("StandardInput=tty-force"));
+        assert!(sd_script.contains("Type=simple"));
+        assert!(sd_script.contains("cinux-console.sh"));
+        assert!(sd_script.contains("cinux-emergency.sh"));
+        assert!(sd_script.contains("emergency.service"));
+        assert!(sd_script.contains("TTYVHangup=no"));
+        assert!(sd_script.contains("systemd-networkd-wait-online.service"));
+        assert!(sd_script.contains("systemd-fsck-root.service"));
+        assert!(sd_script.contains("armbian-zram-config.service"));
+        assert!(sd_script.contains("cloud-init.service"));
+        assert!(sd_script.contains("exec \"$_SD_BIN\" --unit=multi-user.target"));
+        assert!(sd_script.contains("lanjut dengan Fast Shell"));
+        assert!(sd_script.contains("ip_forward"));
+        assert!(sd_script.contains("MASQUERADE"));
+
+        let mut fast_vm = updated.clone();
+        fast_vm.init_mode = "fast_shell".into();
+        let fast_script = generate_uml_boot_script(&fast_vm, true, true, 80, 24);
+
+        for (label, script) in [("fast_shell", &fast_script), ("systemd_fast", &sd_script)] {
+            let script_file = dir.path().join(format!("{label}.sh"));
+            std::fs::write(&script_file, script).unwrap();
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-n", &script_file.to_string_lossy()])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{label} failed /bin/sh -n: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // Syntax-check all three inner generated scripts
+        for (marker, end_marker, fname) in [
+            (
+                "cat <<'CINUX_SETUP_EOF' > /usr/local/sbin/cinux-setup.sh\n",
+                "\nCINUX_SETUP_EOF\n",
+                "cinux-setup.sh",
+            ),
+            (
+                "cat <<'CINUX_CON_SH_EOF' > /usr/local/sbin/cinux-console.sh\n",
+                "\nCINUX_CON_SH_EOF\n",
+                "cinux-console.sh",
+            ),
+            (
+                "cat <<'CINUX_EMERG_SH_EOF' > /usr/local/sbin/cinux-emergency.sh\n",
+                "\nCINUX_EMERG_SH_EOF\n",
+                "cinux-emergency.sh",
+            ),
+        ] {
+            let start = sd_script.find(marker).unwrap() + marker.len();
+            let end = sd_script[start..].find(end_marker).unwrap() + start;
+            let file_path = dir.path().join(fname);
+            std::fs::write(&file_path, &sd_script[start..end]).unwrap();
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-n", &file_path.to_string_lossy()])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{fname} failed /bin/sh -n: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // Run the generated /etc/fstab sanitizer against a temp file and verify idempotency
+        let fstab_start = sd_script.find("  if [ -f /etc/fstab ]; then\n").unwrap();
+        let fstab_end = sd_script[fstab_start..]
+            .find("  rm -f /root/.not_logged_in_yet")
+            .unwrap()
+            + fstab_start;
+        let test_fstab = dir.path().join("fstab");
+        let sanitizer = sd_script[fstab_start..fstab_end]
+            .replace("/etc/fstab", &test_fstab.to_string_lossy());
+        let initial_fstab = "\
+# Armbian/Debian sample fstab
+UUID=1111-2222 /boot/efi vfat defaults 0 2
+UUID=aaaa-bbbb / ext4 defaults,noatime 0 1
+UUID=cccc-dddd none swap sw 0 0
+tmpfs /tmp tmpfs defaults,nosuid 0 0
+UUID=eeee-ffff /data ext4 defaults,nofail 0 2
+";
+        std::fs::write(&test_fstab, initial_fstab).unwrap();
+        let san_file = dir.path().join("sanitize_fstab.sh");
+        std::fs::write(&san_file, &sanitizer).unwrap();
+
+        let run1 = std::process::Command::new("/bin/sh")
+            .arg(&san_file)
+            .output()
+            .unwrap();
+        assert!(run1.status.success(), "fstab sanitizer run1 failed: {}", String::from_utf8_lossy(&run1.stderr));
+        let pass1 = std::fs::read_to_string(&test_fstab).unwrap();
+        assert!(dir.path().join("fstab.cinux.orig").exists());
+        assert!(pass1.contains("# cinux-disabled: UUID=1111-2222 /boot/efi vfat defaults 0 2"));
+        assert!(pass1.contains("# cinux-disabled: UUID=aaaa-bbbb / ext4 defaults,noatime 0 1"));
+        assert!(pass1.contains("# cinux-disabled: UUID=cccc-dddd none swap sw 0 0"));
+        assert!(pass1.contains("tmpfs /tmp tmpfs defaults,nosuid,nofail 0 0"), "got:\n{pass1}");
+        assert!(pass1.contains("UUID=eeee-ffff /data ext4 defaults,nofail 0 0"), "got:\n{pass1}");
+
+        let run2 = std::process::Command::new("/bin/sh")
+            .arg(&san_file)
+            .output()
+            .unwrap();
+        assert!(run2.status.success(), "fstab sanitizer run2 failed: {}", String::from_utf8_lossy(&run2.stderr));
+        let pass2 = std::fs::read_to_string(&test_fstab).unwrap();
+        assert_eq!(pass1, pass2, "fstab sanitizer must be idempotent");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("fstab.cinux.orig")).unwrap(),
+            initial_fstab
+        );
+    }
+
+    #[test]
+    fn openrc_mode_generates_valid_shell_and_inittab() {
+        use crate::backend::uml::{build_uml_invocation, generate_uml_boot_script};
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib_dir = dir.path().join("libs");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::write(lib_dir.join("libuml_kernel.so"), b"stub").unwrap();
+        std::fs::write(lib_dir.join("libuml_stub.so"), b"stub").unwrap();
+
+        let disk = dir.path().join("alpine.ext4");
+        write_test_ext4_image(&disk);
+
+        let mut vm = sample_vm("alp-orc", "alpine-openrc-arm64");
+        vm.disk_path = disk.to_string_lossy().into_owned();
+        vm.init_mode = "openrc".into();
+        vm.net_enabled = true;
+        vm.shared_folder_enabled = true;
+        vm.auto_bootstrap = true;
+        vm.extra_env = "ALP=1".into();
+        vm.startup_cmd = "echo ORC_READY".into();
+
+        let (_, args, _) = build_uml_invocation(
+            &vm,
+            &lib_dir.to_string_lossy(),
+            &dir.path().to_string_lossy(),
+            None,
+        )
+        .unwrap();
+        assert!(args.contains(&"init=/bin/sh".to_string()), "args={args:?}");
+        assert!(args.iter().any(|a| a.starts_with("ubd1r=") && a.ends_with("uml_boot/boot.img")));
+
+        let script = generate_uml_boot_script(&vm, true, true, 80, 24);
+        assert!(script.contains("rc_sys=\"uml\""));
+        assert!(script.contains("/etc/init.d/cinux-setup"));
+        assert!(script.contains("provide net"));
+        assert!(script.contains("tty0::respawn:/usr/local/sbin/cinux-console.sh"));
+        assert!(script.contains("exec /sbin/init"));
+        assert!(script.contains("resize2fs"));
+        assert!(script.contains("/etc/fstab.cinux.orig"));
+        assert!(script.contains("lanjut dengan Fast Shell"));
+        assert!(script.contains("ip_forward"));
+        assert!(script.contains("MASQUERADE"));
+
+        let script_file = dir.path().join("openrc_boot.sh");
+        std::fs::write(&script_file, &script).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-n", &script_file.to_string_lossy()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "openrc boot script failed /bin/sh -n: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        for (marker, end_marker, fname, replace_shebang) in [
+            (
+                "cat <<'CINUX_SETUP_EOF' > /usr/local/sbin/cinux-setup.sh\n",
+                "\nCINUX_SETUP_EOF\n",
+                "cinux-setup.sh",
+                false,
+            ),
+            (
+                "cat <<'CINUX_CON_SH_EOF' > /usr/local/sbin/cinux-console.sh\n",
+                "\nCINUX_CON_SH_EOF\n",
+                "cinux-console.sh",
+                false,
+            ),
+            (
+                "cat <<'CINUX_ORC_SETUP_EOF' > /etc/init.d/cinux-setup\n",
+                "\nCINUX_ORC_SETUP_EOF\n",
+                "cinux-setup.initd",
+                true,
+            ),
+        ] {
+            let start = script.find(marker).unwrap() + marker.len();
+            let end = script[start..].find(end_marker).unwrap() + start;
+            let mut body = script[start..end].to_string();
+            if replace_shebang {
+                body = body.replacen("#!/sbin/openrc-run", "#!/bin/sh", 1);
+            }
+            let file_path = dir.path().join(fname);
+            std::fs::write(&file_path, body).unwrap();
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-n", &file_path.to_string_lossy()])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{fname} failed /bin/sh -n: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn bundled_alpine_openrc_asset_extracts_as_ext4() {
+        let asset = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../android/app/src/main/assets/alpine-openrc-arm64.ext4.xz");
+        if !asset.exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let out_disk = dir.path().join("alpine-openrc-arm64.ext4");
+        let info = crate::disk::extract_xz_disk(&asset, &out_disk).unwrap();
+        assert_eq!(info.format, "ext4");
+        assert!(info.size_mb >= 512, "expected >=512 MiB disk, got {}", info.size_mb);
+    }
+
+    #[test]
+    fn detect_root_partition_picks_largest_ext4_over_small_boot_partition() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // GPT: part 1 = FAT32 (no ext4 magic), part 2 = small ext4 /boot, part 3 = larger ext4 /
+        let gpt_path = dir.path().join("gpt-multi.raw");
+        let mut gpt = vec![0u8; 3 * 1024 * 1024];
+        gpt[512..520].copy_from_slice(b"EFI PART");
+        gpt[512 + 72..512 + 80].copy_from_slice(&2u64.to_le_bytes());
+        gpt[512 + 80..512 + 84].copy_from_slice(&128u32.to_le_bytes());
+        gpt[512 + 84..512 + 88].copy_from_slice(&128u32.to_le_bytes());
+
+        // Partition 1 (EFI, non-ext4): LBA 64..127 (64 sectors)
+        let e1 = 1024;
+        gpt[e1..e1 + 16].fill(1);
+        gpt[e1 + 32..e1 + 40].copy_from_slice(&64u64.to_le_bytes());
+        gpt[e1 + 40..e1 + 48].copy_from_slice(&127u64.to_le_bytes());
+
+        // Partition 2 (small ext4 /boot): LBA 128..383 (256 sectors)
+        let e2 = 1024 + 128;
+        gpt[e2..e2 + 16].fill(2);
+        gpt[e2 + 32..e2 + 40].copy_from_slice(&128u64.to_le_bytes());
+        gpt[e2 + 40..e2 + 48].copy_from_slice(&383u64.to_le_bytes());
+        let p2_off = 128usize * 512;
+        gpt[p2_off + 1024 + 0x38..p2_off + 1024 + 0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+
+        // Partition 3 (large ext4 /): LBA 384..6143 (5760 sectors)
+        let e3 = 1024 + 256;
+        gpt[e3..e3 + 16].fill(3);
+        gpt[e3 + 32..e3 + 40].copy_from_slice(&384u64.to_le_bytes());
+        gpt[e3 + 40..e3 + 48].copy_from_slice(&6143u64.to_le_bytes());
+        let p3_off = 384usize * 512;
+        gpt[p3_off + 1024 + 0x38..p3_off + 1024 + 0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+
+        std::fs::write(&gpt_path, &gpt).unwrap();
+        let gpt_info = inspect_disk(&gpt_path);
+        assert_eq!(gpt_info.format, "GPT (raw)");
+        assert_eq!(gpt_info.root_partition, Some(3));
+
+        // MBR: part 1 = small ext4 /boot (256 sectors), part 2 = large ext4 / (5760 sectors)
+        let mbr_path = dir.path().join("mbr-multi.raw");
+        let mut mbr = vec![0u8; 3 * 1024 * 1024];
+        mbr[510] = 0x55;
+        mbr[511] = 0xAA;
+
+        let m1 = 446;
+        mbr[m1 + 4] = 0x83;
+        mbr[m1 + 8..m1 + 12].copy_from_slice(&128u32.to_le_bytes());
+        mbr[m1 + 12..m1 + 16].copy_from_slice(&256u32.to_le_bytes());
+        mbr[128 * 512 + 1024 + 0x38..128 * 512 + 1024 + 0x3A]
+            .copy_from_slice(&0xEF53u16.to_le_bytes());
+
+        let m2 = 446 + 16;
+        mbr[m2 + 4] = 0x83;
+        mbr[m2 + 8..m2 + 12].copy_from_slice(&384u32.to_le_bytes());
+        mbr[m2 + 12..m2 + 16].copy_from_slice(&5760u32.to_le_bytes());
+        mbr[384 * 512 + 1024 + 0x38..384 * 512 + 1024 + 0x3A]
+            .copy_from_slice(&0xEF53u16.to_le_bytes());
+
+        std::fs::write(&mbr_path, &mbr).unwrap();
+        let mbr_info = inspect_disk(&mbr_path);
+        assert_eq!(mbr_info.format, "MBR (raw)");
+        assert_eq!(mbr_info.root_partition, Some(2));
+    }
+
+    #[test]
+    fn format_utc_datetime_and_boot_script_sync_host_clock() {
+        use crate::backend::uml::{format_utc_datetime, generate_uml_boot_script_with_epoch};
+
+        assert_eq!(format_utc_datetime(0), "1970-01-01 00:00:00");
+        assert_eq!(format_utc_datetime(1_709_164_800), "2024-02-29 00:00:00");
+        assert_eq!(format_utc_datetime(1_798_240_913), "2026-12-25 23:21:53");
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut fast_vm = sample_vm("clk-fast", "debian-13-nocloud-arm64");
+        fast_vm.init_mode = "fast_shell".into();
+        let fast_script = generate_uml_boot_script_with_epoch(
+            &fast_vm,
+            true,
+            false,
+            80,
+            24,
+            1_798_240_913,
+        );
+        assert!(fast_script.contains("date -u -s \"@1798240913\""));
+        assert!(fast_script.contains("date -u -s \"2026-12-25 23:21:53\""));
+        assert!(fast_script.contains("Waktu sistem:"));
+
+        let mut sd_vm = fast_vm.clone();
+        sd_vm.init_mode = "systemd_fast".into();
+        let sd_script = generate_uml_boot_script_with_epoch(
+            &sd_vm,
+            true,
+            false,
+            80,
+            24,
+            1_798_240_913,
+        );
+        assert!(sd_script.contains("date -u -s \"@1798240913\""));
+        assert!(sd_script.contains("date -u -s \"2026-12-25 23:21:53\""));
+        assert!(sd_script.contains("[ -f /etc/fake-hwclock.data ] && printf '%s\\n' '2026-12-25 23:21:53' > /etc/fake-hwclock.data"));
+        assert!(sd_script.contains("fake-hwclock.service"));
+        assert!(sd_script.contains("if [ -L /etc/systemd/system/systemd-timesyncd.service ]"));
+        let mask_line = sd_script
+            .lines()
+            .find(|l| l.trim_start().starts_with("for _u in "))
+            .expect("mask loop missing");
+        assert!(
+            !mask_line.contains("systemd-timesyncd.service"),
+            "systemd-timesyncd.service must not be masked: {mask_line}"
+        );
+        assert!(mask_line.contains("fake-hwclock.service"));
+        assert!(sd_script.contains("_now=\"$(date +%s 2>/dev/null || echo 0)\""));
+        assert!(sd_script.contains("if [ \"$_now\" -lt 1798240913 ] 2>/dev/null; then"));
+        assert!(sd_script.contains("Waktu sistem: %s\\n' \"$(date -u '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || true)\" >> /run/cinux-banner.txt"));
+
+        for (label, script) in [("fast_clk", &fast_script), ("sd_clk", &sd_script)] {
+            let p = dir.path().join(format!("{label}.sh"));
+            std::fs::write(&p, script).unwrap();
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-n", &p.to_string_lossy()])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{label} failed /bin/sh -n: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let marker = "cat <<'CINUX_SETUP_EOF' > /usr/local/sbin/cinux-setup.sh\n";
+        let start = sd_script.find(marker).unwrap() + marker.len();
+        let end = sd_script[start..].find("\nCINUX_SETUP_EOF\n").unwrap() + start;
+        let setup_body = &sd_script[start..end];
+        assert!(setup_body.contains("if [ \"$_now\" -lt 1798240913 ] 2>/dev/null; then"));
+        assert!(setup_body.contains("Waktu sistem:"));
+        let setup_p = dir.path().join("cinux-setup-clk.sh");
+        std::fs::write(&setup_p, setup_body).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-n", &setup_p.to_string_lossy()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cinux-setup.sh failed /bin/sh -n: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn test_inet_checksum(data: &[u8]) -> u16 {
+        let mut sum: u32 = 0;
+        let mut chunks = data.chunks_exact(2);
+        for c in &mut chunks {
+            sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+        }
+        if let Some(&b) = chunks.remainder().first() {
+            sum += (b as u32) << 8;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn test_build_ip_eth(
+        dst_mac: [u8; 6],
+        src_mac: [u8; 6],
+        src_ip: std::net::Ipv4Addr,
+        dst_ip: std::net::Ipv4Addr,
+        proto: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let total = (20 + payload.len()) as u16;
+        let mut f = Vec::with_capacity(14 + 20 + payload.len());
+        f.extend_from_slice(&dst_mac);
+        f.extend_from_slice(&src_mac);
+        f.extend_from_slice(&0x0800u16.to_be_bytes());
+        let ip_s = f.len();
+        f.extend_from_slice(&[0x45, 0x00]);
+        f.extend_from_slice(&total.to_be_bytes());
+        f.extend_from_slice(&1u16.to_be_bytes());
+        f.extend_from_slice(&0u16.to_be_bytes());
+        f.extend_from_slice(&[64, proto, 0, 0]);
+        f.extend_from_slice(&src_ip.octets());
+        f.extend_from_slice(&dst_ip.octets());
+        let c = test_inet_checksum(&f[ip_s..ip_s + 20]);
+        f[ip_s + 10..ip_s + 12].copy_from_slice(&c.to_be_bytes());
+        f.extend_from_slice(payload);
+        f
+    }
+
+    fn test_build_udp_eth(
+        dst_mac: [u8; 6],
+        src_mac: [u8; 6],
+        src_ip: std::net::Ipv4Addr,
+        src_port: u16,
+        dst_ip: std::net::Ipv4Addr,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let ulen = (8 + payload.len()) as u16;
+        let mut udp = Vec::with_capacity(8 + payload.len());
+        udp.extend_from_slice(&src_port.to_be_bytes());
+        udp.extend_from_slice(&dst_port.to_be_bytes());
+        udp.extend_from_slice(&ulen.to_be_bytes());
+        udp.extend_from_slice(&[0, 0]);
+        udp.extend_from_slice(payload);
+        test_build_ip_eth(dst_mac, src_mac, src_ip, dst_ip, 17, &udp)
+    }
+
+    fn test_send_fd(fd: std::os::unix::io::RawFd, data: &[u8]) {
+        let rc = unsafe { libc::send(fd, data.as_ptr().cast(), data.len(), 0) };
+        assert_eq!(rc as usize, data.len(), "send failed: {}", std::io::Error::last_os_error());
+    }
+
+    fn test_recv_fd_timeout(fd: std::os::unix::io::RawFd, timeout_ms: i32) -> Option<Vec<u8>> {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let prc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if prc <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; 65_536];
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+        if n <= 0 {
+            return None;
+        }
+        buf.truncate(n as usize);
+        Some(buf)
+    }
+
+    struct TestGuestIpDev {
+        rx: std::collections::VecDeque<Vec<u8>>,
+        tx: std::collections::VecDeque<Vec<u8>>,
+    }
+
+    struct TestGuestRx(Vec<u8>);
+    impl smoltcp::phy::RxToken for TestGuestRx {
+        fn consume<R, F>(self, f: F) -> R
+        where
+            F: FnOnce(&[u8]) -> R,
+        {
+            f(&self.0)
+        }
+    }
+
+    struct TestGuestTx<'a>(&'a mut std::collections::VecDeque<Vec<u8>>);
+    impl<'a> smoltcp::phy::TxToken for TestGuestTx<'a> {
+        fn consume<R, F>(self, len: usize, f: F) -> R
+        where
+            F: FnOnce(&mut [u8]) -> R,
+        {
+            let mut b = vec![0u8; len];
+            let r = f(&mut b);
+            self.0.push_back(b);
+            r
+        }
+    }
+
+    impl smoltcp::phy::Device for TestGuestIpDev {
+        type RxToken<'a> = TestGuestRx where Self: 'a;
+        type TxToken<'a> = TestGuestTx<'a> where Self: 'a;
+        fn receive(&mut self, _: smoltcp::time::Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            let p = self.rx.pop_front()?;
+            Some((TestGuestRx(p), TestGuestTx(&mut self.tx)))
+        }
+        fn transmit(&mut self, _: smoltcp::time::Instant) -> Option<Self::TxToken<'_>> {
+            Some(TestGuestTx(&mut self.tx))
+        }
+        fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
+            let mut c = smoltcp::phy::DeviceCapabilities::default();
+            c.medium = smoltcp::phy::Medium::Ip;
+            c.max_transmission_unit = 1500;
+            c
+        }
+    }
+
+    #[test]
+    fn uml_net_arp_and_gateway_icmp_echo() {
+        use crate::backend::uml_net::{
+            create_uml_net_socketpair, UmlNetBridge, UmlNetConfig, DEFAULT_GATEWAY_MAC,
+        };
+        use std::net::Ipv4Addr;
+        use std::os::unix::io::AsRawFd;
+
+        let (host_fd, guest_fd) = create_uml_net_socketpair().unwrap();
+        let cfg = UmlNetConfig {
+            guest_ip: Ipv4Addr::new(10, 0, 2, 15),
+            gateway_ip: Ipv4Addr::new(10, 0, 2, 2),
+            guest_mac: [0x02, 0, 0, 0, 0, 1],
+            gateway_mac: DEFAULT_GATEWAY_MAC,
+            isolate_host_loopback: false,
+            port_forwards: Vec::new(),
+            lan_expose: false,
+        };
+        let mut handle = UmlNetBridge::start(host_fd, cfg.clone()).unwrap();
+
+        // Send ARP request for 10.0.2.2
+        let mut arp = [0u8; 42];
+        arp[0..6].fill(0xFF);
+        arp[6..12].copy_from_slice(&cfg.guest_mac);
+        arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        arp[14..16].copy_from_slice(&1u16.to_be_bytes());
+        arp[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+        arp[18] = 6;
+        arp[19] = 4;
+        arp[20..22].copy_from_slice(&1u16.to_be_bytes());
+        arp[22..28].copy_from_slice(&cfg.guest_mac);
+        arp[28..32].copy_from_slice(&cfg.guest_ip.octets());
+        arp[38..42].copy_from_slice(&cfg.gateway_ip.octets());
+        test_send_fd(guest_fd.as_raw_fd(), &arp);
+
+        let arp_rep = test_recv_fd_timeout(guest_fd.as_raw_fd(), 1500).expect("ARP reply missing");
+        assert_eq!(arp_rep.len(), 42);
+        assert_eq!(&arp_rep[12..14], &0x0806u16.to_be_bytes());
+        assert_eq!(&arp_rep[20..22], &2u16.to_be_bytes());
+        assert_eq!(&arp_rep[22..28], &DEFAULT_GATEWAY_MAC);
+        assert_eq!(&arp_rep[28..32], &cfg.gateway_ip.octets());
+
+        // Send ICMP Echo Request to 10.0.2.2
+        let mut icmp = vec![8u8, 0, 0, 0, 0x12, 0x34, 0x00, 0x01, b'p', b'i', b'n', b'g'];
+        let ic = test_inet_checksum(&icmp);
+        icmp[2..4].copy_from_slice(&ic.to_be_bytes());
+        let ping_frame = test_build_ip_eth(
+            cfg.gateway_mac,
+            cfg.guest_mac,
+            cfg.guest_ip,
+            cfg.gateway_ip,
+            1,
+            &icmp,
+        );
+        test_send_fd(guest_fd.as_raw_fd(), &ping_frame);
+
+        let pong = test_recv_fd_timeout(guest_fd.as_raw_fd(), 1500).expect("ICMP reply missing");
+        assert_eq!(&pong[12..14], &0x0800u16.to_be_bytes());
+        assert_eq!(pong[14 + 9], 1);
+        assert_eq!(&pong[14 + 12..14 + 16], &cfg.gateway_ip.octets());
+        assert_eq!(pong[14 + 20], 0); // Echo Reply
+        assert_eq!(&pong[14 + 24..14 + 26], &[0x12, 0x34]);
+        assert_eq!(&pong[14 + 28..14 + 32], b"ping");
+
+        handle.stop();
+    }
+
+    #[test]
+    fn uml_net_full_cone_udp_multicast_drop_and_rebind() {
+        use crate::backend::uml_net::{
+            create_uml_net_socketpair, UmlNetBridge, UmlNetConfig, DEFAULT_GATEWAY_MAC,
+        };
+        use std::net::{Ipv4Addr, UdpSocket};
+        use std::os::unix::io::AsRawFd;
+
+        let s1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let s2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s1.set_read_timeout(Some(Duration::from_millis(1500))).unwrap();
+        s2.set_read_timeout(Some(Duration::from_millis(1500))).unwrap();
+        let p1 = s1.local_addr().unwrap().port();
+        let p2 = s2.local_addr().unwrap().port();
+
+        let (host_fd, guest_fd) = create_uml_net_socketpair().unwrap();
+        let cfg = UmlNetConfig {
+            guest_ip: Ipv4Addr::new(10, 0, 2, 15),
+            gateway_ip: Ipv4Addr::new(10, 0, 2, 2),
+            guest_mac: [0x02, 0, 0, 0, 0, 1],
+            gateway_mac: DEFAULT_GATEWAY_MAC,
+            isolate_host_loopback: false,
+            port_forwards: Vec::new(),
+            lan_expose: false,
+        };
+        let mut handle = UmlNetBridge::start(host_fd, cfg.clone()).unwrap();
+
+        // Multicast SSDP should be silently dropped
+        let mcast = test_build_udp_eth(
+            cfg.gateway_mac,
+            cfg.guest_mac,
+            cfg.guest_ip,
+            51810,
+            Ipv4Addr::new(239, 255, 255, 250),
+            1900,
+            b"M-SEARCH",
+        );
+        test_send_fd(guest_fd.as_raw_fd(), &mcast);
+
+        // Send from guest port 41641 to both s1 and s2 via gateway_ip
+        test_send_fd(
+            guest_fd.as_raw_fd(),
+            &test_build_udp_eth(cfg.gateway_mac, cfg.guest_mac, cfg.guest_ip, 41641, cfg.gateway_ip, p1, b"one"),
+        );
+        test_send_fd(
+            guest_fd.as_raw_fd(),
+            &test_build_udp_eth(cfg.gateway_mac, cfg.guest_mac, cfg.guest_ip, 41641, cfg.gateway_ip, p2, b"two"),
+        );
+
+        let mut buf = [0u8; 64];
+        let (n1, from1) = s1.recv_from(&mut buf).expect("s1 did not receive UDP");
+        assert_eq!(&buf[..n1], b"one");
+        let (n2, from2) = s2.recv_from(&mut buf).expect("s2 did not receive UDP");
+        assert_eq!(&buf[..n2], b"two");
+        assert_eq!(
+            from1.port(),
+            from2.port(),
+            "Full-Cone NAT must preserve same host source port across destinations"
+        );
+
+        s1.send_to(b"rep1", from1).unwrap();
+        s2.send_to(b"rep2", from2).unwrap();
+
+        let mut got = Vec::new();
+        for _ in 0..2 {
+            let f = test_recv_fd_timeout(guest_fd.as_raw_fd(), 1500).expect("UDP reply missing");
+            assert_eq!(f[14 + 9], 17);
+            let src_ip = Ipv4Addr::new(f[14 + 12], f[14 + 13], f[14 + 14], f[14 + 15]);
+            assert_eq!(src_ip, cfg.gateway_ip);
+            let dst_port = u16::from_be_bytes([f[14 + 22], f[14 + 23]]);
+            assert_eq!(dst_port, 41641);
+            let ulen = u16::from_be_bytes([f[14 + 24], f[14 + 25]]) as usize;
+            got.push(f[14 + 28..14 + 20 + ulen].to_vec());
+        }
+        assert!(got.contains(&b"rep1".to_vec()) && got.contains(&b"rep2".to_vec()));
+
+        // Trigger Android network switch and verify socket rebinds cleanly
+        handle.notify_network_changed();
+        std::thread::sleep(Duration::from_millis(60));
+        test_send_fd(
+            guest_fd.as_raw_fd(),
+            &test_build_udp_eth(cfg.gateway_mac, cfg.guest_mac, cfg.guest_ip, 41641, cfg.gateway_ip, p1, b"after"),
+        );
+        let (n3, from3) = s1.recv_from(&mut buf).expect("s1 did not receive UDP after rebind");
+        assert_eq!(&buf[..n3], b"after");
+        s1.send_to(b"rep3", from3).unwrap();
+        let f3 = test_recv_fd_timeout(guest_fd.as_raw_fd(), 1500).expect("UDP reply missing after rebind");
+        let ulen3 = u16::from_be_bytes([f3[14 + 24], f3[14 + 25]]) as usize;
+        assert_eq!(&f3[14 + 28..14 + 20 + ulen3], b"rep3");
+
+        handle.stop();
+    }
+
+    #[test]
+    fn uml_net_tcp_outbound_proxy_and_loopback_isolation() {
+        use crate::backend::uml_net::{
+            create_uml_net_socketpair, UmlNetBridge, UmlNetConfig, DEFAULT_GATEWAY_MAC,
+        };
+        use smoltcp::iface::{Config as SConfig, Interface, SocketSet};
+        use smoltcp::socket::tcp::{Socket as TcpSock, SocketBuffer};
+        use smoltcp::time::Instant as SInstant;
+        use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
+        use std::io::{Read, Write};
+        use std::net::{Ipv4Addr, TcpListener};
+        use std::os::unix::io::AsRawFd;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host_port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut b = [0u8; 64];
+            let n = s.read(&mut b).unwrap();
+            s.write_all(&b[..n]).unwrap();
+        });
+
+        let (host_fd, guest_fd) = create_uml_net_socketpair().unwrap();
+        let cfg = UmlNetConfig {
+            guest_ip: Ipv4Addr::new(10, 0, 2, 15),
+            gateway_ip: Ipv4Addr::new(10, 0, 2, 2),
+            guest_mac: [0x02, 0, 0, 0, 0, 1],
+            gateway_mac: DEFAULT_GATEWAY_MAC,
+            isolate_host_loopback: false,
+            port_forwards: Vec::new(),
+            lan_expose: false,
+        };
+        let mut handle = UmlNetBridge::start(host_fd, cfg.clone()).unwrap();
+
+        let t0 = std::time::Instant::now();
+        let mut dev = TestGuestIpDev {
+            rx: std::collections::VecDeque::new(),
+            tx: std::collections::VecDeque::new(),
+        };
+        let mut iface = Interface::new(
+            SConfig::new(HardwareAddress::Ip),
+            &mut dev,
+            SInstant::from_millis(0),
+        );
+        iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::Ipv4(cfg.guest_ip), 24));
+        });
+        let _ = iface.routes_mut().add_default_ipv4_route(cfg.gateway_ip);
+        let mut sockets = SocketSet::new(vec![]);
+        let mut sock = TcpSock::new(
+            SocketBuffer::new(vec![0; 8192]),
+            SocketBuffer::new(vec![0; 8192]),
+        );
+        sock.connect(
+            iface.context(),
+            IpEndpoint::new(IpAddress::Ipv4(cfg.gateway_ip), host_port),
+            50_123,
+        )
+        .unwrap();
+        let sh = sockets.add(sock);
+
+        let mut sent = false;
+        let mut echoed = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            let now = SInstant::from_micros(t0.elapsed().as_micros() as i64);
+            iface.poll(now, &mut dev, &mut sockets);
+            while let Some(ip_pkt) = dev.tx.pop_front() {
+                let mut eth = Vec::with_capacity(14 + ip_pkt.len());
+                eth.extend_from_slice(&cfg.gateway_mac);
+                eth.extend_from_slice(&cfg.guest_mac);
+                eth.extend_from_slice(&0x0800u16.to_be_bytes());
+                eth.extend_from_slice(&ip_pkt);
+                test_send_fd(guest_fd.as_raw_fd(), &eth);
+            }
+            if let Some(frame) = test_recv_fd_timeout(guest_fd.as_raw_fd(), 20) {
+                if frame.len() >= 34 && &frame[12..14] == &0x0800u16.to_be_bytes() {
+                    dev.rx.push_back(frame[14..].to_vec());
+                    iface.poll(now, &mut dev, &mut sockets);
+                }
+            }
+            let s = sockets.get_mut::<TcpSock>(sh);
+            if !sent && s.can_send() {
+                s.send_slice(b"hello-cinux").unwrap();
+                sent = true;
+            }
+            if s.can_recv() {
+                let mut tmp = [0u8; 64];
+                if let Ok(n) = s.recv_slice(&mut tmp) {
+                    echoed.extend_from_slice(&tmp[..n]);
+                    if echoed == b"hello-cinux" {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(echoed, b"hello-cinux");
+        server.join().unwrap();
+        handle.stop();
+
+        // Now verify isolate_host_loopback=true replies with RST+ACK
+        let (host_fd2, guest_fd2) = create_uml_net_socketpair().unwrap();
+        let mut cfg_iso = cfg.clone();
+        cfg_iso.isolate_host_loopback = true;
+        let mut handle2 = UmlNetBridge::start(host_fd2, cfg_iso).unwrap();
+        let mut tcp_syn = [0u8; 20];
+        tcp_syn[0..2].copy_from_slice(&50001u16.to_be_bytes());
+        tcp_syn[2..4].copy_from_slice(&host_port.to_be_bytes());
+        tcp_syn[4..8].copy_from_slice(&1000u32.to_be_bytes());
+        tcp_syn[12] = 0x50;
+        tcp_syn[13] = 0x02; // SYN
+        test_send_fd(
+            guest_fd2.as_raw_fd(),
+            &test_build_ip_eth(cfg.gateway_mac, cfg.guest_mac, cfg.guest_ip, cfg.gateway_ip, 6, &tcp_syn),
+        );
+        let rst = test_recv_fd_timeout(guest_fd2.as_raw_fd(), 1500).expect("RST+ACK missing");
+        assert_eq!(rst[14 + 9], 6);
+        assert_eq!(rst[14 + 20 + 13], 0x14, "expected RST|ACK");
+        handle2.stop();
+    }
+
+    #[test]
+    fn uml_net_host_to_guest_port_forward() {
+        use crate::backend::uml_net::{
+            create_uml_net_socketpair, UmlNetBridge, UmlNetConfig, DEFAULT_GATEWAY_MAC,
+        };
+        use smoltcp::iface::{Config as SConfig, Interface, SocketSet};
+        use smoltcp::socket::tcp::{Socket as TcpSock, SocketBuffer};
+        use smoltcp::time::Instant as SInstant;
+        use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
+        use std::io::{Read, Write};
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        use std::os::unix::io::AsRawFd;
+
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let (host_fd, guest_fd) = create_uml_net_socketpair().unwrap();
+        let cfg = UmlNetConfig {
+            guest_ip: Ipv4Addr::new(10, 0, 2, 15),
+            gateway_ip: Ipv4Addr::new(10, 0, 2, 2),
+            guest_mac: [0x02, 0, 0, 0, 0, 1],
+            gateway_mac: DEFAULT_GATEWAY_MAC,
+            isolate_host_loopback: false,
+            port_forwards: vec![crate::backend::uml_net::ForwardTarget {
+                host_port,
+                target_ip: None,
+                target_port: 8080,
+            }],
+            lan_expose: false,
+        };
+        let mut handle = UmlNetBridge::start(host_fd, cfg.clone()).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+
+        let client = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", host_port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            stream.write_all(b"ping-guest").unwrap();
+            let mut buf = [0u8; 32];
+            let n = stream.read(&mut buf).unwrap();
+            buf[..n].to_vec()
+        });
+
+        let t0 = std::time::Instant::now();
+        let mut dev = TestGuestIpDev {
+            rx: std::collections::VecDeque::new(),
+            tx: std::collections::VecDeque::new(),
+        };
+        let mut iface = Interface::new(
+            SConfig::new(HardwareAddress::Ip),
+            &mut dev,
+            SInstant::from_millis(0),
+        );
+        iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::Ipv4(cfg.guest_ip), 24));
+        });
+        let _ = iface.routes_mut().add_default_ipv4_route(cfg.gateway_ip);
+        let mut sockets = SocketSet::new(vec![]);
+        let mut sock = TcpSock::new(
+            SocketBuffer::new(vec![0; 8192]),
+            SocketBuffer::new(vec![0; 8192]),
+        );
+        sock.listen(8080).unwrap();
+        let sh = sockets.add(sock);
+
+        let mut received = Vec::new();
+        let mut replied = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && !replied {
+            let now = SInstant::from_micros(t0.elapsed().as_micros() as i64);
+            iface.poll(now, &mut dev, &mut sockets);
+            while let Some(ip_pkt) = dev.tx.pop_front() {
+                let mut eth = Vec::with_capacity(14 + ip_pkt.len());
+                eth.extend_from_slice(&cfg.gateway_mac);
+                eth.extend_from_slice(&cfg.guest_mac);
+                eth.extend_from_slice(&0x0800u16.to_be_bytes());
+                eth.extend_from_slice(&ip_pkt);
+                test_send_fd(guest_fd.as_raw_fd(), &eth);
+            }
+            if let Some(frame) = test_recv_fd_timeout(guest_fd.as_raw_fd(), 20) {
+                if frame.len() >= 34 && &frame[12..14] == &0x0800u16.to_be_bytes() {
+                    dev.rx.push_back(frame[14..].to_vec());
+                    iface.poll(now, &mut dev, &mut sockets);
+                }
+            }
+            let s = sockets.get_mut::<TcpSock>(sh);
+            if s.can_recv() {
+                let mut tmp = [0u8; 64];
+                if let Ok(n) = s.recv_slice(&mut tmp) {
+                    received.extend_from_slice(&tmp[..n]);
+                }
+            }
+            if received == b"ping-guest" && s.can_send() {
+                s.send_slice(b"pong-host").unwrap();
+                replied = true;
+            }
+        }
+        // Flush final reply frames to host
+        for _ in 0..5 {
+            let now = SInstant::from_micros(t0.elapsed().as_micros() as i64);
+            iface.poll(now, &mut dev, &mut sockets);
+            while let Some(ip_pkt) = dev.tx.pop_front() {
+                let mut eth = Vec::with_capacity(14 + ip_pkt.len());
+                eth.extend_from_slice(&cfg.gateway_mac);
+                eth.extend_from_slice(&cfg.guest_mac);
+                eth.extend_from_slice(&0x0800u16.to_be_bytes());
+                eth.extend_from_slice(&ip_pkt);
+                test_send_fd(guest_fd.as_raw_fd(), &eth);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(received, b"ping-guest");
+        assert_eq!(client.join().unwrap(), b"pong-host");
+        handle.stop();
+    }
+
+    #[test]
+    fn uml_net_hot_reload_and_remote_ip_forward() {
+        use crate::backend::uml_net::{
+            create_uml_net_socketpair, ForwardTarget, UmlNetBridge, UmlNetConfig,
+            DEFAULT_GATEWAY_MAC,
+        };
+        use smoltcp::iface::{Config as SConfig, Interface, SocketSet};
+        use smoltcp::socket::tcp::{Socket as TcpSock, SocketBuffer};
+        use smoltcp::time::Instant as SInstant;
+        use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
+        use std::io::{Read, Write};
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        use std::os::unix::io::AsRawFd;
+
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let (host_fd, guest_fd) = create_uml_net_socketpair().unwrap();
+        let cfg = UmlNetConfig {
+            guest_ip: Ipv4Addr::new(10, 0, 2, 15),
+            gateway_ip: Ipv4Addr::new(10, 0, 2, 2),
+            guest_mac: [0x02, 0, 0, 0, 0, 1],
+            gateway_mac: DEFAULT_GATEWAY_MAC,
+            isolate_host_loopback: false,
+            port_forwards: Vec::new(),
+            lan_expose: false,
+        };
+        let mut handle = UmlNetBridge::start(host_fd, cfg.clone()).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            TcpStream::connect(("127.0.0.1", host_port)).is_err(),
+            "port should not listen before hot-reload"
+        );
+
+        let remote_ip = Ipv4Addr::new(100, 85, 49, 109);
+        handle.update_port_forwards(
+            vec![ForwardTarget {
+                host_port,
+                target_ip: Some(remote_ip),
+                target_port: 3000,
+            }],
+            false,
+        );
+        std::thread::sleep(Duration::from_millis(60));
+
+        let client = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", host_port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            stream.write_all(b"hello-tailscale").unwrap();
+            let mut buf = [0u8; 64];
+            let n = stream.read(&mut buf).unwrap();
+            buf[..n].to_vec()
+        });
+
+        let t0 = std::time::Instant::now();
+        let mut dev = TestGuestIpDev {
+            rx: std::collections::VecDeque::new(),
+            tx: std::collections::VecDeque::new(),
+        };
+        let mut iface = Interface::new(
+            SConfig::new(HardwareAddress::Ip),
+            &mut dev,
+            SInstant::from_millis(0),
+        );
+        iface.set_any_ip(true);
+        iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::Ipv4(cfg.guest_ip), 24));
+        });
+        let _ = iface.routes_mut().add_default_ipv4_route(cfg.gateway_ip);
+        let mut sockets = SocketSet::new(vec![]);
+        let mut sock = TcpSock::new(
+            SocketBuffer::new(vec![0; 8192]),
+            SocketBuffer::new(vec![0; 8192]),
+        );
+        sock.listen((IpAddress::Ipv4(remote_ip), 3000)).unwrap();
+        let sh = sockets.add(sock);
+
+        let mut received = Vec::new();
+        let mut replied = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && !replied {
+            let now = SInstant::from_micros(t0.elapsed().as_micros() as i64);
+            iface.poll(now, &mut dev, &mut sockets);
+            while let Some(ip_pkt) = dev.tx.pop_front() {
+                let mut eth = Vec::with_capacity(14 + ip_pkt.len());
+                eth.extend_from_slice(&cfg.gateway_mac);
+                eth.extend_from_slice(&cfg.guest_mac);
+                eth.extend_from_slice(&0x0800u16.to_be_bytes());
+                eth.extend_from_slice(&ip_pkt);
+                test_send_fd(guest_fd.as_raw_fd(), &eth);
+            }
+            if let Some(frame) = test_recv_fd_timeout(guest_fd.as_raw_fd(), 20) {
+                if frame.len() >= 34 && &frame[12..14] == &0x0800u16.to_be_bytes() {
+                    dev.rx.push_back(frame[14..].to_vec());
+                    iface.poll(now, &mut dev, &mut sockets);
+                }
+            }
+            let s = sockets.get_mut::<TcpSock>(sh);
+            if s.can_recv() {
+                let mut tmp = [0u8; 64];
+                if let Ok(n) = s.recv_slice(&mut tmp) {
+                    received.extend_from_slice(&tmp[..n]);
+                }
+            }
+            if received == b"hello-tailscale" && s.can_send() {
+                s.send_slice(b"ok-from-ts-vm").unwrap();
+                replied = true;
+            }
+        }
+        for _ in 0..5 {
+            let now = SInstant::from_micros(t0.elapsed().as_micros() as i64);
+            iface.poll(now, &mut dev, &mut sockets);
+            while let Some(ip_pkt) = dev.tx.pop_front() {
+                let mut eth = Vec::with_capacity(14 + ip_pkt.len());
+                eth.extend_from_slice(&cfg.gateway_mac);
+                eth.extend_from_slice(&cfg.guest_mac);
+                eth.extend_from_slice(&0x0800u16.to_be_bytes());
+                eth.extend_from_slice(&ip_pkt);
+                test_send_fd(guest_fd.as_raw_fd(), &eth);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(received, b"hello-tailscale");
+        assert_eq!(client.join().unwrap(), b"ok-from-ts-vm");
+
+        handle.update_port_forwards(Vec::new(), false);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            TcpStream::connect(("127.0.0.1", host_port)).is_err(),
+            "port should stop listening after hot-unbind"
+        );
+        handle.stop();
     }
 }

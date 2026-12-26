@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
@@ -17,9 +18,11 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -29,16 +32,23 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -59,6 +69,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -66,6 +78,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.cinux.linux.bridge.ActiveVmState
 import com.cinux.linux.bridge.TerAppNative
 import com.cinux.linux.bridge.TerminalSnapshot
+import com.cinux.linux.bridge.VmProfileInfo
 import com.cinux.linux.ui.terminal.ExtraKeysBar
 import com.cinux.linux.ui.terminal.TerminalCanvasView
 import com.cinux.linux.ui.terminal.TerminalSelection
@@ -103,8 +116,11 @@ private fun pasteTextToTerminal(text: String, bracketedPaste: Boolean) {
 @Composable
 fun TerminalScreen(
     activeState: ActiveVmState,
+    activeVm: VmProfileInfo? = null,
     onBootLinux: () -> Unit,
     onStopVm: () -> Unit,
+    onUpdatePortForwards: (vmId: String, portForwards: String, lanExpose: Boolean) -> String? = { _, _, _ -> null },
+    onOpenUrl: (String) -> Unit = {},
     @Suppress("UNUSED_PARAMETER") onRefreshState: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -117,6 +133,7 @@ fun TerminalScreen(
     var canvasViewRef by remember { mutableStateOf<TerminalCanvasView?>(null) }
     var selection by remember { mutableStateOf<TerminalSelection?>(null) }
     var showClipboardDialog by remember { mutableStateOf(false) }
+    var showPortForwardDialog by remember { mutableStateOf(false) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
 
     fun copyCurrentSelection(): Boolean {
@@ -389,6 +406,24 @@ fun TerminalScreen(
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
+                            if (activeVm != null && activeVm.netEnabled) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(TerAppColors.SurfaceElevated)
+                                        .border(1.dp, TerAppColors.Border, RoundedCornerShape(6.dp))
+                                        .clickable { showPortForwardDialog = true },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Default.SwapHoriz,
+                                        contentDescription = "Alihkan IP:Port",
+                                        tint = TerAppColors.Emerald,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
                         }
                         Box(
                             modifier = Modifier
@@ -556,6 +591,18 @@ fun TerminalScreen(
                 showClipboardDialog = false
                 canvasViewRef?.startDefaultSelection()
             },
+            onStatus = { msg -> statusBanner = msg }
+        )
+    }
+
+    if (showPortForwardDialog && activeVm != null) {
+        QuickPortForwardDialog(
+            vm = activeVm,
+            onDismiss = { showPortForwardDialog = false },
+            onUpdate = { nextPorts, nextLan ->
+                onUpdatePortForwards(activeVm.id, nextPorts, nextLan)
+            },
+            onOpenUrl = onOpenUrl,
             onStatus = { msg -> statusBanner = msg }
         )
     }
@@ -826,4 +873,287 @@ private fun backendShortLabel(kind: String): String = when (kind) {
     "uml_arm64" -> "UML"
     "qemu_aarch64" -> "QEMU"
     else -> "SH"
+}
+
+internal fun suggestFreeHostPort(existingTokens: List<String>, targetPort: Int?): String {
+    val used = mutableSetOf<Int>()
+    existingTokens.forEach { tok ->
+        val hostPart = tok.substringBefore(':').trim()
+        if (hostPart.contains('-')) {
+            val a = hostPart.substringBefore('-').trim().toIntOrNull()
+            val b = hostPart.substringAfter('-').trim().toIntOrNull()
+            if (a != null && b != null && a <= b) {
+                for (p in a..b) used.add(p)
+            }
+        } else {
+            hostPart.toIntOrNull()?.let { used.add(it) }
+        }
+    }
+    if (targetPort != null && targetPort in 1024..65535 && targetPort !in used) {
+        return targetPort.toString()
+    }
+    var candidate = 8081
+    while (candidate in used && candidate < 65535) {
+        candidate++
+    }
+    return candidate.toString()
+}
+
+internal fun buildForwardRuleToken(rawTarget: String, rawHostPort: String): Pair<String?, String?> {
+    val cleaned = rawTarget
+        .trim()
+        .removePrefix("http://")
+        .removePrefix("https://")
+        .substringBefore('/')
+        .trim()
+    if (cleaned.isEmpty()) {
+        return null to "Masukkan target IP:Port atau Port VM."
+    }
+    val hostPort = rawHostPort.trim().toIntOrNull()
+        ?: return null to "Port HP harus angka 1024–65535."
+    if (hostPort !in 1024..65535) {
+        return null to "Port HP harus di rentang 1024–65535."
+    }
+    return if (cleaned.contains(':')) {
+        val ip = cleaned.substringBefore(':').trim()
+        val tp = cleaned.substringAfter(':').trim().toIntOrNull()
+        if (ip.isEmpty() || tp == null || tp !in 1..65535) {
+            null to "Format target IP:Port tidak valid (mis. 100.85.49.109:3000)."
+        } else {
+            "$hostPort:$ip:$tp" to null
+        }
+    } else {
+        val tp = cleaned.toIntOrNull()
+        if (tp == null || tp !in 1..65535) {
+            null to "Port VM harus angka 1–65535 (atau gunakan format IP:Port)."
+        } else {
+            (if (hostPort == tp) "$hostPort" else "$hostPort:$tp") to null
+        }
+    }
+}
+
+internal fun singleHostPortFromToken(token: String): Int? {
+    val hostPart = token.substringBefore(':').trim()
+    if (hostPart.contains('-')) return null
+    return hostPart.toIntOrNull()?.takeIf { it in 1024..65535 }
+}
+
+internal fun formatForwardBadgeLabel(token: String): String {
+    val parts = token.split(':').map { it.trim() }
+    return when (parts.size) {
+        3 -> ":${parts[0]}→${parts[1]}:${parts[2]}"
+        2 -> "${parts[0]}→${parts[1]}"
+        else -> ":$token"
+    }
+}
+
+@Composable
+private fun QuickPortForwardDialog(
+    vm: VmProfileInfo,
+    onDismiss: () -> Unit,
+    onUpdate: (String, Boolean) -> String?,
+    onOpenUrl: (String) -> Unit,
+    onStatus: (String) -> Unit
+) {
+    val currentTokens = remember(vm.portForwards) {
+        vm.portForwards.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+    }
+    var targetInput by remember { mutableStateOf("") }
+    var hostPortInput by remember(currentTokens) { mutableStateOf(suggestFreeHostPort(currentTokens, null)) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .heightIn(max = 620.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(TerAppColors.Surface)
+                .border(1.dp, TerAppColors.Border, RoundedCornerShape(16.dp))
+                .padding(16.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Alihkan IP:Port & Port Forward",
+                        color = TerAppColors.TextPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        "Langsung aktif tanpa restart VM",
+                        color = TerAppColors.Emerald,
+                        fontSize = 11.sp,
+                        fontFamily = MonoFont
+                    )
+                }
+                IconButton(onClick = onDismiss, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.Default.Close, contentDescription = "Tutup", tint = TerAppColors.TextMuted)
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            Column(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = targetInput,
+                    onValueChange = { raw ->
+                        targetInput = raw
+                        errorMsg = null
+                        val cleaned = raw.trim().removePrefix("http://").removePrefix("https://").substringBefore('/')
+                        val tp = if (cleaned.contains(':')) {
+                            cleaned.substringAfter(':').trim().toIntOrNull()
+                        } else {
+                            cleaned.trim().toIntOrNull()
+                        }
+                        if (tp != null && tp in 1..65535) {
+                            hostPortInput = suggestFreeHostPort(currentTokens, tp)
+                        }
+                    },
+                    label = { Text("Target (IP:Port atau Port VM)") },
+                    placeholder = { Text("100.85.49.109:3000 atau 3000") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = hostPortInput,
+                        onValueChange = { hostPortInput = it; errorMsg = null },
+                        label = { Text("Port HP") },
+                        placeholder = { Text("8081") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = {
+                            val (newToken, parseErr) = buildForwardRuleToken(targetInput, hostPortInput)
+                            if (parseErr != null || newToken == null) {
+                                errorMsg = parseErr
+                                return@Button
+                            }
+                            val next = (currentTokens + newToken).joinToString(",")
+                            val err = onUpdate(next, vm.lanExpose)
+                            if (err != null) {
+                                errorMsg = err
+                            } else {
+                                targetInput = ""
+                                errorMsg = null
+                                onStatus("Dialihkan: $newToken")
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = TerAppColors.Emerald)
+                    ) {
+                        Text("Tambah", color = TerAppColors.Background, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    }
+                }
+
+                errorMsg?.let { err ->
+                    Text(err, color = TerAppColors.Error, fontSize = 11.sp, lineHeight = 15.sp)
+                }
+
+                HorizontalDivider(color = TerAppColors.Border)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Akses dari LAN Wi-Fi (0.0.0.0)", color = TerAppColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            if (vm.lanExpose) "Bind 0.0.0.0 (bisa dari PC/HP lain)" else "Bind 127.0.0.1 (hanya browser HP ini)",
+                            color = TerAppColors.TextMuted,
+                            fontSize = 10.sp
+                        )
+                    }
+                    Switch(
+                        checked = vm.lanExpose,
+                        onCheckedChange = { checked ->
+                            val err = onUpdate(vm.portForwards, checked)
+                            if (err != null) errorMsg = err
+                        }
+                    )
+                }
+
+                Text("Aturan Aktif (${currentTokens.size})", color = TerAppColors.TextMuted, fontSize = 11.sp)
+                if (currentTokens.isEmpty()) {
+                    Text(
+                        "Belum ada aturan port forward.",
+                        color = TerAppColors.TextMuted,
+                        fontSize = 12.sp,
+                        fontFamily = MonoFont
+                    )
+                } else {
+                    val bindHost = if (vm.lanExpose) "0.0.0.0" else "127.0.0.1"
+                    currentTokens.forEach { token ->
+                        val parts = token.split(':').map { it.trim() }
+                        val hostPort = singleHostPortFromToken(token)
+                        val titleText = when (parts.size) {
+                            3 -> "$bindHost:${parts[0]} → ${parts[1]}:${parts[2]}"
+                            2 -> "$bindHost:${parts[0]} → VM:${parts[1]}"
+                            else -> "$bindHost:$token → VM:$token"
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(TerAppColors.SurfaceElevated)
+                                .border(1.dp, TerAppColors.Border, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = titleText,
+                                color = TerAppColors.TextPrimary,
+                                fontSize = 11.sp,
+                                fontFamily = MonoFont,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (hostPort != null) {
+                                OutlinedButton(
+                                    onClick = { onOpenUrl("http://127.0.0.1:$hostPort") },
+                                    shape = RoundedCornerShape(8.dp),
+                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(3.dp))
+                                    Text("Buka", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                                }
+                            }
+                            IconButton(
+                                onClick = {
+                                    val next = currentTokens.filter { it != token }.joinToString(",")
+                                    val err = onUpdate(next, vm.lanExpose)
+                                    if (err != null) errorMsg = err
+                                },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(Icons.Default.Delete, contentDescription = "Hapus", tint = TerAppColors.Error, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

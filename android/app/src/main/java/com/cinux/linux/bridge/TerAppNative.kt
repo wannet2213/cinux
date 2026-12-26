@@ -43,7 +43,12 @@ data class DistroEntry(
     val defaultDiskMb: Long,
     val notes: String,
     val downloaded: Boolean = false,
-    val localPath: String? = null
+    val localPath: String? = null,
+    val sizeBytes: Long = 0L,
+    val allocatedBytes: Long = 0L,
+    val diskFormat: String = "",
+    val builtin: Boolean = false,
+    val custom: Boolean = false
 )
 
 data class VmProfileInfo(
@@ -70,6 +75,7 @@ data class VmProfileInfo(
     val diskReadonly: Boolean = false,
     val sharedFolderEnabled: Boolean = true,
     val autoBootstrap: Boolean = true,
+    val initMode: String = "fast_shell",
     val extraEnv: String = "",
     val startupCmd: String = "",
     val status: String
@@ -250,8 +256,10 @@ object TerAppNative {
 
     external fun nativeDeleteVm(vmId: String): String
     external fun nativeAttachImage(vmId: String, diskPath: String, kernelPath: String): String
-    external fun nativeExtractAndAttachGzipDisk(vmId: String, gzPath: String, destFileName: String): String
-    external fun nativeRegisterDownloadedDisk(distroId: String, filePath: String): String
+    external fun nativeRegisterBaseImage(distroId: String, filePath: String): String
+    external fun nativeExtractBaseGzip(distroId: String, gzPath: String): String
+    external fun nativeImportCustomBase(name: String, filePath: String): String
+    external fun nativeDeleteBaseImage(baseId: String): String
     external fun nativeSetVmNetworking(vmId: String, enabled: Boolean): String
     external fun nativeSetVmPortForwards(vmId: String, portForwards: String, lanExpose: Boolean): String
     external fun nativeUpdateVmSettings(vmId: String, settingsJson: String): String
@@ -270,6 +278,7 @@ object TerAppNative {
     external fun nativeWaitForUpdate(lastRevision: Long, timeoutMs: Int): Boolean
     external fun nativeWakeWaiter()
     external fun nativeSetSharedStorageDir(path: String)
+    external fun nativeNotifyNetworkChanged()
     external fun nativeAvfPushOutput(bytes: ByteArray)
     external fun nativeAvfPollInput(): ByteArray?
 
@@ -319,7 +328,12 @@ object TerAppNative {
                         defaultDiskMb = o.optLong("default_disk_mb", 4096),
                         notes = o.optString("notes"),
                         downloaded = o.optBoolean("downloaded", false),
-                        localPath = if (o.isNull("local_path")) null else o.optString("local_path")
+                        localPath = if (o.isNull("local_path")) null else o.optString("local_path"),
+                        sizeBytes = o.optLong("size_bytes", 0L),
+                        allocatedBytes = o.optLong("allocated_bytes", 0L),
+                        diskFormat = o.optString("disk_format", ""),
+                        builtin = o.optBoolean("builtin", false),
+                        custom = o.optBoolean("custom", false)
                     )
                 )
             }
@@ -356,6 +370,7 @@ object TerAppNative {
                         diskReadonly = o.optBoolean("disk_readonly", false),
                         sharedFolderEnabled = o.optBoolean("shared_folder_enabled", true),
                         autoBootstrap = o.optBoolean("auto_bootstrap", true),
+                        initMode = o.optString("init_mode", "fast_shell"),
                         extraEnv = o.optString("extra_env", ""),
                         startupCmd = o.optString("startup_cmd", ""),
                         status = o.optString("status", "stopped")

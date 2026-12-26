@@ -6,11 +6,16 @@ use crate::backend::uml::UmlBackend;
 use crate::backend::{VmBackend, VmState};
 use crate::config::{
     builtin_distro_catalog, default_dns_servers, default_gateway_ip, default_guest_ip,
-    default_hostname, default_mac_address, default_port_forwards, normalize_dns_servers,
-    normalize_extra_env, normalize_port_forwards, validate_hostname, validate_ipv4,
-    validate_mac_address, BackendKind, DistroCatalogEntry, VmProfile, VmSettingsUpdate,
+    default_hostname, default_init_mode, default_init_mode_for_distro, default_mac_address,
+    default_port_forwards, expand_port_forward_entries, normalize_dns_servers, normalize_extra_env,
+    normalize_init_mode, normalize_port_forwards, validate_hostname, validate_ipv4,
+    validate_mac_address, BackendKind, CustomBaseEntry, DistroCatalogEntry, VmProfile,
+    VmSettingsUpdate,
 };
-use crate::disk::{create_sparse_disk, extract_gzip_disk, inspect_disk, resize_disk};
+use crate::disk::{
+    create_sparse_disk, detect_magic_kind, extract_gzip_disk, extract_xz_disk, inspect_disk,
+    resize_disk, sparse_copy_file, ArchiveKind,
+};
 use crate::probe::{probe_device, DeviceProbe, ProbeInput};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -66,38 +71,76 @@ pub struct TerAppRuntime {
 impl TerAppRuntime {
     pub fn init(data_dir: PathBuf, input: ProbeInput, bundled_initrd_path: Option<String>) -> Self {
         let _ = std::fs::create_dir_all(data_dir.join("disks"));
+        let _ = std::fs::create_dir_all(data_dir.join("images"));
         let _ = std::fs::create_dir_all(data_dir.join("kernels"));
         let _ = std::fs::create_dir_all(data_dir.join("cache"));
         let _ = std::fs::create_dir_all(data_dir.join("uml_home"));
         let _ = std::fs::create_dir_all(data_dir.join("uml_tmp"));
         crate::backend::cleanup_orphan_uml_processes();
 
-        let probe = probe_device(&input);
-        let mut loaded = VmProfile::load_all(&data_dir);
-        let mut changed = false;
+        let images_dir = data_dir.join("images");
+        let bundled_alpine_disk = images_dir.join("alpine-openrc-arm64.ext4");
+        let mut legacy_initrd: Option<String> = None;
 
-        if loaded.is_empty() {
-            let default_vm = make_default_armbian_profile(&data_dir);
-            let _ = create_sparse_disk(Path::new(&default_vm.disk_path), 64);
-            loaded.push(default_vm);
-            changed = true;
-        }
-
-        if let Some(initrd) = bundled_initrd_path.filter(|p| !p.is_empty() && Path::new(p).exists()) {
-            if let Some(existing) = loaded.iter_mut().find(|v| v.id == "alpine-uml-instant") {
-                if existing.initrd_path.as_deref() != Some(initrd.as_str()) {
-                    existing.initrd_path = Some(initrd);
-                    changed = true;
+        if let Some(asset_raw) = bundled_initrd_path
+            .as_deref()
+            .filter(|p| !p.is_empty() && Path::new(p).is_file())
+        {
+            let asset_path = Path::new(asset_raw);
+            if detect_magic_kind(asset_path) == ArchiveKind::Xz {
+                if extract_xz_disk(asset_path, &bundled_alpine_disk).is_ok() {
+                    let cache_dir = data_dir.join("cache");
+                    if is_path_inside_dir(asset_path, &cache_dir) {
+                        let _ = std::fs::remove_file(asset_path);
+                    }
+                }
+            } else if is_valid_disk_file(asset_path) {
+                if asset_path != bundled_alpine_disk.as_path()
+                    && !is_valid_disk_file(&bundled_alpine_disk)
+                {
+                    let _ = sparse_copy_file(asset_path, &bundled_alpine_disk);
                 }
             } else {
-                loaded.insert(0, make_alpine_instant_profile(&initrd));
-                changed = true;
+                legacy_initrd = Some(asset_raw.to_owned());
             }
         }
 
-        if sync_downloaded_images(&data_dir, &probe, &mut loaded) {
+        let probe = probe_device(&input);
+        let store_exists = VmProfile::store_path(&data_dir).exists();
+        let mut loaded = VmProfile::load_all(&data_dir);
+        let mut changed = false;
+
+        if !store_exists {
+            if is_valid_disk_file(&bundled_alpine_disk) {
+                let dst = data_dir.join("disks").join("alpine-openrc-default.raw");
+                if let Ok(mut info) = sparse_copy_file(&bundled_alpine_disk, &dst) {
+                    if info.size_mb < 1024 {
+                        if let Ok(resized) = resize_disk(&dst, 1024) {
+                            info = resized;
+                        }
+                    }
+                    loaded.push(make_alpine_openrc_profile(
+                        &dst.to_string_lossy(),
+                        info.size_mb,
+                    ));
+                }
+            } else if let Some(initrd) = legacy_initrd.as_deref() {
+                loaded.push(make_alpine_instant_profile(initrd));
+            }
+            // Always persist vms.json on first launch so deleting all VMs later never re-seeds.
             changed = true;
+        } else if let Some(initrd) = legacy_initrd.as_deref() {
+            for vm in &mut loaded {
+                if vm.distro_id == "alpine-uml-instant"
+                    && vm.initrd_path.as_deref() != Some(initrd)
+                {
+                    vm.initrd_path = Some(initrd.to_owned());
+                    changed = true;
+                }
+            }
         }
+
+        migrate_pending_downloads_to_images(&data_dir);
 
         if changed {
             let _ = VmProfile::save_all(&data_dir, &loaded);
@@ -169,48 +212,128 @@ impl TerAppRuntime {
         }
     }
 
+    pub fn notify_network_changed(&self) {
+        if let Ok(mut guard) = self.backend.lock() {
+            if let Some(b) = guard.as_mut() {
+                b.notify_network_changed();
+            }
+        }
+    }
+
+    fn apply_live_port_forwards_if_active(
+        &self,
+        vm_id: &str,
+        port_forwards: &str,
+        lan_expose: bool,
+    ) {
+        let is_active = self
+            .active_vm
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(id, _, _)| id == vm_id))
+            .unwrap_or(false);
+        if !is_active {
+            return;
+        }
+        let targets = expand_port_forward_entries(port_forwards)
+            .into_iter()
+            .map(|(host_port, target_ip, target_port)| crate::backend::uml_net::ForwardTarget {
+                host_port,
+                target_ip,
+                target_port,
+            })
+            .collect();
+        if let Ok(mut guard) = self.backend.lock() {
+            if let Some(b) = guard.as_mut() {
+                b.update_port_forwards(targets, lan_expose);
+            }
+        }
+    }
+
     pub fn distro_catalog(&self) -> Vec<DistroCatalogEntry> {
         let mut catalog = builtin_distro_catalog();
         let vms = self.vms.lock().unwrap();
-        let disks_dir = self.data_dir.join("disks");
-        let downloads_dir = self.data_dir.join("downloads");
+        let images_dir = self.data_dir.join("images");
 
         for entry in &mut catalog {
+            if entry.id == "alpine-openrc-arm64" {
+                let bundled = images_dir.join("alpine-openrc-arm64.ext4");
+                if is_valid_disk_file(&bundled) {
+                    let info = inspect_disk(&bundled);
+                    entry.downloaded = true;
+                    entry.builtin = true;
+                    entry.disk_format = info.format;
+                    entry.size_bytes = info.size_bytes;
+                    entry.allocated_bytes = info.allocated_bytes;
+                    entry.local_path = Some(bundled.to_string_lossy().into_owned());
+                }
+                continue;
+            }
             if entry.id == "alpine-uml-instant" {
-                if let Some(vm) = vms.iter().find(|v| v.id == "alpine-uml-instant") {
+                let mut found_initrd: Option<String> = None;
+                let bundled = self.data_dir.join("initramfs").join("initramfs-alpine.cpio");
+                if bundled.exists() {
+                    found_initrd = Some(bundled.to_string_lossy().into_owned());
+                } else if let Some(vm) = vms.iter().find(|v| v.distro_id == "alpine-uml-instant") {
                     if let Some(initrd) = vm.initrd_path.as_deref() {
                         if !initrd.is_empty() && Path::new(initrd).exists() {
-                            entry.downloaded = true;
-                            entry.local_path = Some(initrd.to_owned());
-                            continue;
+                            found_initrd = Some(initrd.to_owned());
                         }
                     }
                 }
+                if let Some(initrd) = found_initrd {
+                    let info = inspect_disk(Path::new(&initrd));
+                    entry.downloaded = true;
+                    entry.builtin = true;
+                    entry.disk_format = "initramfs".into();
+                    entry.size_bytes = info.size_bytes;
+                    entry.allocated_bytes = info.allocated_bytes;
+                    entry.local_path = Some(initrd);
+                }
+                continue;
             }
 
             let disk_name = entry.file_name.trim_end_matches(".gz");
-            let disk_candidate = disks_dir.join(disk_name);
-            let dl_candidate = downloads_dir.join(&entry.file_name);
-
-            if is_valid_disk_file(&disk_candidate) {
-                entry.downloaded = true;
-                entry.local_path = Some(disk_candidate.to_string_lossy().into_owned());
-                continue;
-            }
-            if is_valid_disk_file(&dl_candidate) {
-                entry.downloaded = true;
-                entry.local_path = Some(dl_candidate.to_string_lossy().into_owned());
-                continue;
-            }
-            if let Some(vm) = vms.iter().find(|v| v.distro_id == entry.id) {
-                if !vm.disk_path.is_empty() {
-                    let info = inspect_disk(Path::new(&vm.disk_path));
-                    if info.exists && info.format != "Missing" && info.format != "Empty/Sparse" {
-                        entry.downloaded = true;
-                        entry.local_path = Some(vm.disk_path.clone());
-                    }
+            let base_candidate = images_dir.join(disk_name);
+            if is_valid_disk_file(&base_candidate) {
+                let info = inspect_disk(&base_candidate);
+                if info.format != "Missing" && info.format != "Empty/Sparse" {
+                    entry.downloaded = true;
+                    entry.disk_format = info.format;
+                    entry.size_bytes = info.size_bytes;
+                    entry.allocated_bytes = info.allocated_bytes;
+                    entry.local_path = Some(base_candidate.to_string_lossy().into_owned());
                 }
             }
+        }
+
+        for custom in CustomBaseEntry::load_all(&images_dir) {
+            let path = images_dir.join(&custom.file_name);
+            if !path.is_file() {
+                continue;
+            }
+            let info = inspect_disk(&path);
+            let default_disk_mb = info.size_mb.max(512);
+            catalog.push(DistroCatalogEntry {
+                id: custom.id,
+                name: custom.name,
+                family: "Custom / Armbian".into(),
+                arch: "arm64".into(),
+                version: "lokal".into(),
+                download_url: None,
+                file_name: custom.file_name,
+                default_cmdline: "console=ttyAMA0,115200 root=/dev/vda1 rw rootwait".into(),
+                default_memory_mb: 1024,
+                default_disk_mb,
+                notes: "Base image lokal hasil impor. Setiap VM dibuat sebagai salinan disk mandiri.".into(),
+                downloaded: true,
+                local_path: Some(path.to_string_lossy().into_owned()),
+                size_bytes: info.size_bytes,
+                allocated_bytes: info.allocated_bytes,
+                disk_format: info.format,
+                builtin: false,
+                custom: true,
+            });
         }
 
         catalog
@@ -228,54 +351,46 @@ impl TerAppRuntime {
         vcpus: u32,
         memory_mb: u64,
         disk_mb: u64,
-        clone_base_image: bool,
+        _clone_base_image: bool,
     ) -> Result<VmProfile, String> {
         let catalog = self.distro_catalog();
-        let entry = catalog
-            .iter()
-            .find(|e| e.id == distro_id)
-            .unwrap_or(&catalog[0]);
+        let Some(entry) = catalog.iter().find(|e| e.id == distro_id) else {
+            return Err("Base image belum tersedia. Unduh atau impor terlebih dahulu di tab Base.".into());
+        };
+        if !entry.downloaded {
+            return Err("Base image belum tersedia. Unduh atau impor terlebih dahulu di tab Base.".into());
+        }
         let id = format!(
             "vm-{}-{}",
             now_epoch(),
             self.vms.lock().unwrap().len() + 1
         );
         let alloc_mb = disk_mb.max(64);
-        let alpine_initrd = self.data_dir.join("initramfs").join("initramfs-alpine.cpio");
 
-        let (disk_path, disk_size_mb, initrd_path) =
-            if entry.id == "alpine-uml-instant" && alpine_initrd.exists() {
-                (
-                    String::new(),
-                    0u64,
-                    Some(alpine_initrd.to_string_lossy().into_owned()),
-                )
-            } else {
-                let dst = self.data_dir.join("disks").join(format!("{id}.raw"));
-                if let Some(parent) = dst.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let cloned_src = if clone_base_image {
-                    entry.local_path.as_deref().filter(|p| {
-                        !p.is_empty() && !p.ends_with(".gz") && Path::new(p).is_file()
-                    })
-                } else {
-                    None
-                };
-                if let Some(src) = cloned_src {
-                    std::fs::copy(src, &dst)
-                        .map_err(|e| format!("gagal menyalin image dasar: {e}"))?;
-                    let mut info = inspect_disk(&dst);
-                    if alloc_mb > info.size_mb {
-                        info = resize_disk(&dst, alloc_mb)
-                            .map_err(|e| format!("gagal memperbesar disk hasil salinan: {e}"))?;
-                    }
-                    (dst.to_string_lossy().into_owned(), info.size_mb, None)
-                } else {
-                    create_sparse_disk(&dst, alloc_mb).map_err(|e| e.to_string())?;
-                    (dst.to_string_lossy().into_owned(), alloc_mb, None)
-                }
-            };
+        let (disk_path, disk_size_mb, initrd_path) = if entry.id == "alpine-uml-instant" {
+            let initrd = entry
+                .local_path
+                .clone()
+                .ok_or_else(|| "File initramfs Alpine bawaan tidak ditemukan.".to_string())?;
+            (String::new(), 0u64, Some(initrd))
+        } else {
+            let src = entry
+                .local_path
+                .as_deref()
+                .filter(|p| !p.is_empty() && Path::new(p).is_file())
+                .ok_or_else(|| "File base image tidak ditemukan di images/.".to_string())?;
+            let dst = self.data_dir.join("disks").join(format!("{id}.raw"));
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let mut info = sparse_copy_file(Path::new(src), &dst)
+                .map_err(|e| format!("gagal menyalin base image: {e}"))?;
+            if alloc_mb > info.size_mb {
+                info = resize_disk(&dst, alloc_mb)
+                    .map_err(|e| format!("gagal memperbesar disk VM: {e}"))?;
+            }
+            (dst.to_string_lossy().into_owned(), info.size_mb, None)
+        };
 
         let profile = VmProfile {
             id,
@@ -305,6 +420,7 @@ impl TerAppRuntime {
             disk_readonly: false,
             shared_folder_enabled: true,
             auto_bootstrap: true,
+            init_mode: default_init_mode_for_distro(&entry.id),
             extra_env: String::new(),
             startup_cmd: String::new(),
             created_at_epoch: now_epoch(),
@@ -331,7 +447,19 @@ impl TerAppRuntime {
         let mut guard = self.vms.lock().unwrap();
         if let Some(pos) = guard.iter().position(|v| v.id == vm_id) {
             let removed = guard.remove(pos);
-            let _ = std::fs::remove_file(&removed.disk_path);
+            let disk_str = removed.disk_path.trim();
+            if !disk_str.is_empty() {
+                let disk_path = Path::new(disk_str);
+                let disks_dir = self.data_dir.join("disks");
+                let images_dir = self.data_dir.join("images");
+                let initramfs_dir = self.data_dir.join("initramfs");
+                if is_path_inside_dir(disk_path, &disks_dir)
+                    && !is_path_inside_dir(disk_path, &images_dir)
+                    && !is_path_inside_dir(disk_path, &initramfs_dir)
+                {
+                    let _ = std::fs::remove_file(disk_path);
+                }
+            }
             VmProfile::save_all(&self.data_dir, &guard).map_err(|e| e.to_string())?;
             Ok(())
         } else {
@@ -404,14 +532,18 @@ impl TerAppRuntime {
         lan_expose: bool,
     ) -> Result<VmProfile, String> {
         let normalized = normalize_port_forwards(port_forwards)?;
-        let mut guard = self.vms.lock().unwrap();
-        let Some(vm) = guard.iter_mut().find(|v| v.id == vm_id) else {
-            return Err(format!("VM '{vm_id}' tidak ditemukan"));
+        let cloned = {
+            let mut guard = self.vms.lock().unwrap();
+            let Some(vm) = guard.iter_mut().find(|v| v.id == vm_id) else {
+                return Err(format!("VM '{vm_id}' tidak ditemukan"));
+            };
+            vm.port_forwards = normalized;
+            vm.lan_expose = lan_expose;
+            let cloned = vm.clone();
+            VmProfile::save_all(&self.data_dir, &guard).map_err(|e| e.to_string())?;
+            cloned
         };
-        vm.port_forwards = normalized;
-        vm.lan_expose = lan_expose;
-        let cloned = vm.clone();
-        VmProfile::save_all(&self.data_dir, &guard).map_err(|e| e.to_string())?;
+        self.apply_live_port_forwards_if_active(vm_id, &cloned.port_forwards, cloned.lan_expose);
         Ok(cloned)
     }
 
@@ -493,6 +625,9 @@ impl TerAppRuntime {
         if let Some(auto_boot) = update.auto_bootstrap {
             vm.auto_bootstrap = auto_boot;
         }
+        if let Some(init_mode) = update.init_mode {
+            vm.init_mode = normalize_init_mode(&init_mode)?;
+        }
         if let Some(extra_env) = update.extra_env {
             vm.extra_env = normalize_extra_env(&extra_env)?;
         }
@@ -508,6 +643,8 @@ impl TerAppRuntime {
 
         let cloned = vm.clone();
         VmProfile::save_all(&self.data_dir, &guard).map_err(|e| e.to_string())?;
+        drop(guard);
+        self.apply_live_port_forwards_if_active(vm_id, &cloned.port_forwards, cloned.lan_expose);
         Ok(cloned)
     }
 
@@ -554,37 +691,11 @@ impl TerAppRuntime {
         Ok(cloned)
     }
 
-    pub fn extract_and_attach_gzip_disk(
-        &self,
-        vm_id: &str,
-        gz_path: &str,
-        dest_file_name: &str,
-    ) -> Result<VmProfile, String> {
-        let out_name = if dest_file_name.trim().is_empty() {
-            format!("{vm_id}.ext4")
-        } else {
-            dest_file_name.trim().trim_end_matches(".gz").to_owned()
-        };
-        let out_path = self.data_dir.join("disks").join(out_name);
-        let info = extract_gzip_disk(Path::new(gz_path.trim()), &out_path)
-            .map_err(|e| format!("gagal mengekstrak gzip disk: {e}"))?;
-
-        let mut guard = self.vms.lock().unwrap();
-        let Some(vm) = guard.iter_mut().find(|v| v.id == vm_id) else {
-            return Err(format!("VM '{vm_id}' tidak ditemukan"));
-        };
-        vm.disk_path = info.path;
-        vm.disk_size_mb = info.size_mb;
-        let cloned = vm.clone();
-        VmProfile::save_all(&self.data_dir, &guard).map_err(|e| e.to_string())?;
-        Ok(cloned)
-    }
-
-    pub fn register_downloaded_disk(
+    pub fn register_base_image(
         &self,
         distro_id: &str,
         file_path: &str,
-    ) -> Result<VmProfile, String> {
+    ) -> Result<DistroCatalogEntry, String> {
         let catalog = builtin_distro_catalog();
         let entry = catalog
             .iter()
@@ -596,71 +707,185 @@ impl TerAppRuntime {
             return Err(format!("file image tidak ditemukan: {}", file_path.trim()));
         }
 
-        let disks_dir = self.data_dir.join("disks");
-        std::fs::create_dir_all(&disks_dir).map_err(|e| e.to_string())?;
+        let images_dir = self.data_dir.join("images");
+        std::fs::create_dir_all(&images_dir).map_err(|e| e.to_string())?;
         let dest_name = entry.file_name.trim_end_matches(".gz");
-        let dest = disks_dir.join(dest_name);
+        let dest = images_dir.join(dest_name);
+        let downloads_dir = self.data_dir.join("downloads");
+        let src_in_downloads = is_path_inside_dir(src, &downloads_dir);
 
-        let final_path = if src != dest {
-            match std::fs::rename(src, &dest) {
-                Ok(()) => dest,
-                Err(_) => {
-                    std::fs::copy(src, &dest).map_err(|e| e.to_string())?;
+        if src != dest {
+            if src_in_downloads {
+                if std::fs::rename(src, &dest).is_err() {
+                    sparse_copy_file(src, &dest).map_err(|e| e.to_string())?;
                     let _ = std::fs::remove_file(src);
-                    dest
                 }
+            } else {
+                sparse_copy_file(src, &dest).map_err(|e| e.to_string())?;
             }
-        } else {
-            dest
-        };
-
-        let info = inspect_disk(&final_path);
-        let final_str = final_path.to_string_lossy().into_owned();
-
-        let mut guard = self.vms.lock().unwrap();
-        if let Some(existing) = guard
-            .iter_mut()
-            .find(|v| v.id == entry.id || v.distro_id == entry.id)
-        {
-            existing.disk_path = final_str;
-            existing.disk_size_mb = info.size_mb;
-            let cloned = existing.clone();
-            VmProfile::save_all(&self.data_dir, &guard).map_err(|e| e.to_string())?;
-            return Ok(cloned);
         }
 
-        let vm = VmProfile {
-            id: entry.id.clone(),
-            name: entry.name.clone(),
-            distro_id: entry.id.clone(),
-            backend: self.probe.recommended_backend,
-            vcpus: 1,
-            memory_mb: entry.default_memory_mb,
-            disk_size_mb: info.size_mb,
-            disk_path: final_str,
-            kernel_path: None,
-            initrd_path: None,
-            cmdline: entry.default_cmdline.clone(),
-            net_enabled: true,
-            port_forwards: default_port_forwards(),
-            lan_expose: false,
-            hostname: default_hostname(),
-            guest_ip: default_guest_ip(),
-            gateway_ip: default_gateway_ip(),
-            dns_servers: default_dns_servers(),
-            mac_address: default_mac_address(),
-            isolate_host_loopback: false,
-            disk_readonly: false,
-            shared_folder_enabled: true,
-            auto_bootstrap: true,
-            extra_env: String::new(),
-            startup_cmd: String::new(),
-            created_at_epoch: now_epoch(),
-            status: "stopped".into(),
+        self.distro_catalog()
+            .into_iter()
+            .find(|c| c.id == entry.id)
+            .ok_or_else(|| "Gagal membaca ulang base image.".into())
+    }
+
+    pub fn extract_base_gzip(
+        &self,
+        distro_id: &str,
+        gz_path: &str,
+    ) -> Result<DistroCatalogEntry, String> {
+        let catalog = builtin_distro_catalog();
+        let entry = catalog
+            .iter()
+            .find(|e| e.id == distro_id)
+            .ok_or_else(|| format!("distro '{distro_id}' tidak ditemukan di katalog"))?;
+
+        let src = Path::new(gz_path.trim());
+        if !src.exists() {
+            return Err(format!("file arsip tidak ditemukan: {}", gz_path.trim()));
+        }
+
+        let images_dir = self.data_dir.join("images");
+        std::fs::create_dir_all(&images_dir).map_err(|e| e.to_string())?;
+        let out_name = entry.file_name.trim_end_matches(".gz");
+        let out_path = images_dir.join(out_name);
+        extract_gzip_disk(src, &out_path)
+            .map_err(|e| format!("gagal mengekstrak gzip base image: {e}"))?;
+        let _ = std::fs::remove_file(src);
+
+        self.distro_catalog()
+            .into_iter()
+            .find(|c| c.id == entry.id)
+            .ok_or_else(|| "Gagal membaca ulang base image.".into())
+    }
+
+    pub fn import_custom_base(
+        &self,
+        name: &str,
+        src_path: &str,
+    ) -> Result<DistroCatalogEntry, String> {
+        let src = Path::new(src_path.trim());
+        let meta = std::fs::metadata(src)
+            .map_err(|_| format!("file base image tidak ditemukan: {}", src_path.trim()))?;
+        if !meta.is_file() {
+            return Err("Path base image bukan file reguler.".into());
+        }
+
+        let downloads_dir = self.data_dir.join("downloads");
+        let src_in_downloads = is_path_inside_dir(src, &downloads_dir);
+        let magic = detect_magic_kind(src);
+
+        if magic == ArchiveKind::Qcow2 {
+            if src_in_downloads {
+                let _ = std::fs::remove_file(src);
+            }
+            return Err("Format QCOW2 belum didukung langsung oleh UML. Pilih image format RAW/IMG/EXT4 (mis. Armbian .img.xz, Debian nocloud .raw, atau Alpine RAW).".into());
+        }
+        let min_bytes = match magic {
+            ArchiveKind::Xz | ArchiveKind::Gzip => 32,
+            _ => 1024 * 1024,
         };
-        guard.push(vm.clone());
-        VmProfile::save_all(&self.data_dir, &guard).map_err(|e| e.to_string())?;
-        Ok(vm)
+        if meta.len() < min_bytes {
+            return Err("File base image tidak valid atau ukurannya terlalu kecil.".into());
+        }
+
+        let images_dir = self.data_dir.join("images");
+        std::fs::create_dir_all(&images_dir).map_err(|e| e.to_string())?;
+        let mut custom_list = CustomBaseEntry::load_all(&images_dir);
+        let id = format!("custom-{}-{}", now_epoch(), custom_list.len() + 1);
+        let file_name = format!("{id}.raw");
+        let dest = images_dir.join(&file_name);
+
+        let info = match magic {
+            ArchiveKind::Xz => {
+                let res = extract_xz_disk(src, &dest)
+                    .map_err(|e| format!("gagal mengekstrak arsip .xz: {e}"))?;
+                if src_in_downloads {
+                    let _ = std::fs::remove_file(src);
+                }
+                res
+            }
+            ArchiveKind::Gzip => {
+                let res = extract_gzip_disk(src, &dest)
+                    .map_err(|e| format!("gagal mengekstrak arsip .gz: {e}"))?;
+                if src_in_downloads {
+                    let _ = std::fs::remove_file(src);
+                }
+                res
+            }
+            _ => {
+                if src_in_downloads {
+                    if std::fs::rename(src, &dest).is_err() {
+                        sparse_copy_file(src, &dest).map_err(|e| e.to_string())?;
+                        let _ = std::fs::remove_file(src);
+                    }
+                } else {
+                    sparse_copy_file(src, &dest).map_err(|e| e.to_string())?;
+                }
+                inspect_disk(&dest)
+            }
+        };
+
+        if info.format == "QCOW2" {
+            let _ = std::fs::remove_file(&dest);
+            return Err("Format QCOW2 belum didukung langsung oleh UML. Pilih image format RAW/IMG/EXT4 (mis. Armbian .img.xz, Debian nocloud .raw, atau Alpine RAW).".into());
+        }
+        if info.size_bytes < 1024 * 1024 {
+            let _ = std::fs::remove_file(&dest);
+            return Err("Hasil ekstrak image terlalu kecil (< 1 MiB).".into());
+        }
+
+        let clean_name = name.trim();
+        let display_name = if clean_name.is_empty() {
+            src.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| id.clone())
+        } else {
+            clean_name.to_owned()
+        };
+
+        custom_list.push(CustomBaseEntry {
+            id: id.clone(),
+            name: display_name,
+            file_name,
+            created_at_epoch: now_epoch(),
+        });
+        CustomBaseEntry::save_all(&images_dir, &custom_list).map_err(|e| e.to_string())?;
+
+        self.distro_catalog()
+            .into_iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| "Gagal membaca ulang base image impor.".into())
+    }
+
+    pub fn delete_base_image(&self, base_id: &str) -> Result<(), String> {
+        if base_id == "alpine-openrc-arm64" || base_id == "alpine-uml-instant" {
+            return Err("Base bawaan Alpine Linux tidak dapat dihapus.".into());
+        }
+        let images_dir = self.data_dir.join("images");
+        if let Some(entry) = builtin_distro_catalog().into_iter().find(|e| e.id == base_id) {
+            let disk_name = entry.file_name.trim_end_matches(".gz");
+            let path = images_dir.join(disk_name);
+            if path.exists() && is_path_inside_dir(&path, &images_dir) {
+                std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+            }
+            return Ok(());
+        }
+
+        let mut custom_list = CustomBaseEntry::load_all(&images_dir);
+        if let Some(pos) = custom_list.iter().position(|c| c.id == base_id) {
+            let removed = custom_list.remove(pos);
+            let path = images_dir.join(&removed.file_name);
+            if path.exists() && is_path_inside_dir(&path, &images_dir) {
+                let _ = std::fs::remove_file(&path);
+            }
+            CustomBaseEntry::save_all(&images_dir, &custom_list).map_err(|e| e.to_string())?;
+            Ok(())
+        } else {
+            Err(format!("Base image '{base_id}' tidak ditemukan."))
+        }
     }
 
     fn resolve_backend(&self, requested: BackendKind) -> BackendKind {
@@ -714,6 +939,7 @@ impl TerAppRuntime {
                         disk_readonly: false,
                         shared_folder_enabled: true,
                         auto_bootstrap: true,
+                        init_mode: default_init_mode(),
                         extra_env: String::new(),
                         startup_cmd: String::new(),
                         created_at_epoch: now_epoch(),
@@ -854,6 +1080,7 @@ impl TerAppRuntime {
             disk_readonly: false,
             shared_folder_enabled: false,
             auto_bootstrap: false,
+            init_mode: default_init_mode(),
             extra_env: String::new(),
             startup_cmd: String::new(),
             created_at_epoch: now_epoch(),
@@ -1077,6 +1304,39 @@ impl TerAppRuntime {
     }
 }
 
+fn make_alpine_openrc_profile(disk_path: &str, disk_size_mb: u64) -> VmProfile {
+    VmProfile {
+        id: "alpine-openrc-default".into(),
+        name: "Alpine Linux 3.25 (OpenRC)".into(),
+        distro_id: "alpine-openrc-arm64".into(),
+        backend: BackendKind::UmlArm64,
+        vcpus: 2,
+        memory_mb: 512,
+        disk_size_mb,
+        disk_path: disk_path.to_owned(),
+        kernel_path: None,
+        initrd_path: None,
+        cmdline: "init=/bin/sh".into(),
+        net_enabled: true,
+        port_forwards: default_port_forwards(),
+        lan_expose: false,
+        hostname: default_hostname(),
+        guest_ip: default_guest_ip(),
+        gateway_ip: default_gateway_ip(),
+        dns_servers: default_dns_servers(),
+        mac_address: default_mac_address(),
+        isolate_host_loopback: false,
+        disk_readonly: false,
+        shared_folder_enabled: true,
+        auto_bootstrap: true,
+        init_mode: "openrc".into(),
+        extra_env: String::new(),
+        startup_cmd: String::new(),
+        created_at_epoch: now_epoch(),
+        status: "stopped".into(),
+    }
+}
+
 fn make_alpine_instant_profile(initrd_path: &str) -> VmProfile {
     VmProfile {
         id: "alpine-uml-instant".into(),
@@ -1102,42 +1362,7 @@ fn make_alpine_instant_profile(initrd_path: &str) -> VmProfile {
         disk_readonly: false,
         shared_folder_enabled: true,
         auto_bootstrap: true,
-        extra_env: String::new(),
-        startup_cmd: String::new(),
-        created_at_epoch: now_epoch(),
-        status: "stopped".into(),
-    }
-}
-
-fn make_default_armbian_profile(data_dir: &Path) -> VmProfile {
-    VmProfile {
-        id: "armbian-bookworm-1".into(),
-        name: "Armbian Bookworm ARM64".into(),
-        distro_id: "armbian-bookworm-minimal".into(),
-        backend: BackendKind::Auto,
-        vcpus: 2,
-        memory_mb: 1024,
-        disk_size_mb: 64,
-        disk_path: data_dir
-            .join("disks")
-            .join("armbian-bookworm-1.raw")
-            .to_string_lossy()
-            .into_owned(),
-        kernel_path: None,
-        initrd_path: None,
-        cmdline: "console=ttyAMA0,115200 root=/dev/vda1 rw rootwait".into(),
-        net_enabled: true,
-        port_forwards: default_port_forwards(),
-        lan_expose: false,
-        hostname: default_hostname(),
-        guest_ip: default_guest_ip(),
-        gateway_ip: default_gateway_ip(),
-        dns_servers: default_dns_servers(),
-        mac_address: default_mac_address(),
-        isolate_host_loopback: false,
-        disk_readonly: false,
-        shared_folder_enabled: true,
-        auto_bootstrap: true,
+        init_mode: default_init_mode(),
         extra_env: String::new(),
         startup_cmd: String::new(),
         created_at_epoch: now_epoch(),
@@ -1153,85 +1378,37 @@ fn is_valid_disk_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn sync_downloaded_images(data_dir: &Path, probe: &DeviceProbe, vms: &mut Vec<VmProfile>) -> bool {
-    let disks_dir = data_dir.join("disks");
-    let downloads_dir = data_dir.join("downloads");
-    let mut changed = false;
-
-    for entry in builtin_distro_catalog() {
-        if entry.download_url.is_none() {
-            continue;
-        }
-        let disk_name = entry.file_name.trim_end_matches(".gz");
-        let dl_path = downloads_dir.join(&entry.file_name);
-        let disk_path = disks_dir.join(disk_name);
-
-        if !entry.file_name.ends_with(".gz") && is_valid_disk_file(&dl_path) && !disk_path.exists() {
-            let _ = std::fs::create_dir_all(&disks_dir);
-            if std::fs::rename(&dl_path, &disk_path).is_ok() {
-                changed = true;
-            }
-        }
-
-        if !is_valid_disk_file(&disk_path) {
-            continue;
-        }
-        let disk_str = disk_path.to_string_lossy().into_owned();
-        if vms.iter().any(|v| v.disk_path == disk_str) {
-            continue;
-        }
-
-        let info = inspect_disk(&disk_path);
-        if info.format == "Empty/Sparse" || info.format == "Missing" {
-            continue;
-        }
-
-        if let Some(existing) = vms
-            .iter_mut()
-            .find(|v| v.distro_id == entry.id)
-        {
-            let cur_info = inspect_disk(Path::new(&existing.disk_path));
-            if !cur_info.exists || cur_info.format == "Empty/Sparse" || cur_info.format == "Missing" {
-                existing.disk_path = disk_str;
-                existing.disk_size_mb = info.size_mb;
-                changed = true;
-            }
-            continue;
-        }
-
-        vms.push(VmProfile {
-            id: entry.id.clone(),
-            name: entry.name.clone(),
-            distro_id: entry.id.clone(),
-            backend: probe.recommended_backend,
-            vcpus: 1,
-            memory_mb: entry.default_memory_mb,
-            disk_size_mb: info.size_mb,
-            disk_path: disk_str,
-            kernel_path: None,
-            initrd_path: None,
-            cmdline: entry.default_cmdline.clone(),
-            net_enabled: true,
-            port_forwards: default_port_forwards(),
-            lan_expose: false,
-            hostname: default_hostname(),
-            guest_ip: default_guest_ip(),
-            gateway_ip: default_gateway_ip(),
-            dns_servers: default_dns_servers(),
-            mac_address: default_mac_address(),
-            isolate_host_loopback: false,
-            disk_readonly: false,
-            shared_folder_enabled: true,
-            auto_bootstrap: true,
-            extra_env: String::new(),
-            startup_cmd: String::new(),
-            created_at_epoch: now_epoch(),
-            status: "stopped".into(),
-        });
-        changed = true;
+fn is_path_inside_dir(path: &Path, dir: &Path) -> bool {
+    if let (Ok(c_path), Ok(c_dir)) = (std::fs::canonicalize(path), std::fs::canonicalize(dir)) {
+        return c_path.starts_with(&c_dir);
     }
+    if let Some(parent) = path.parent() {
+        if let (Ok(c_parent), Ok(c_dir)) = (std::fs::canonicalize(parent), std::fs::canonicalize(dir))
+        {
+            return c_parent.starts_with(&c_dir);
+        }
+    }
+    path.starts_with(dir)
+}
 
-    changed
+fn migrate_pending_downloads_to_images(data_dir: &Path) {
+    let downloads_dir = data_dir.join("downloads");
+    let images_dir = data_dir.join("images");
+    for entry in builtin_distro_catalog() {
+        if entry.download_url.is_none() || entry.file_name.ends_with(".gz") {
+            continue;
+        }
+        let dl_path = downloads_dir.join(&entry.file_name);
+        let base_path = images_dir.join(&entry.file_name);
+        if is_valid_disk_file(&dl_path) && !base_path.exists() {
+            let _ = std::fs::create_dir_all(&images_dir);
+            if std::fs::rename(&dl_path, &base_path).is_err()
+                && sparse_copy_file(&dl_path, &base_path).is_ok()
+            {
+                let _ = std::fs::remove_file(&dl_path);
+            }
+        }
+    }
 }
 
 fn now_epoch() -> u64 {

@@ -1,16 +1,47 @@
+use super::uml_net::{create_uml_net_socketpair, ForwardTarget, UmlNetBridge, UmlNetConfig, UmlNetHandle};
 use super::{cleanup_orphan_uml_processes, BackendError, PtyProcess, VmBackend, VmState};
-use crate::config::{build_umnet_fwd_spec, normalize_port_forwards, BackendKind, VmProfile};
+use crate::config::{normalize_port_forwards, BackendKind, VmProfile};
 use crate::disk::inspect_disk;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn current_unix_epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn format_utc_datetime(epoch_secs: u64) -> String {
+    let days = (epoch_secs / 86_400) as i64;
+    let secs_of_day = epoch_secs % 86_400;
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}")
+}
 
 pub struct UmlBackend {
     native_lib_dir: String,
     data_dir: String,
     shared_storage_dir: Option<PathBuf>,
     proc: Option<PtyProcess>,
+    net_bridge: Option<UmlNetHandle>,
     latest_size: Arc<Mutex<(usize, usize)>>,
 }
 
@@ -25,7 +56,16 @@ impl UmlBackend {
             data_dir,
             shared_storage_dir,
             proc: None,
+            net_bridge: None,
             latest_size: Arc::new(Mutex::new((60, 24))),
+        }
+    }
+}
+
+impl Drop for UmlBackend {
+    fn drop(&mut self) {
+        if let Some(mut bridge) = self.net_bridge.take() {
+            bridge.stop();
         }
     }
 }
@@ -51,8 +91,6 @@ pub fn build_uml_invocation(
     let lib_dir = Path::new(native_lib_dir);
     let kernel_bin = lib_dir.join("libuml_kernel.so");
     let stub_bin = lib_dir.join("libuml_stub.so");
-    let umnet_bin = lib_dir.join("libuml_umnet.so");
-    let passt_bin = lib_dir.join("libuml_passt.so");
 
     if !kernel_bin.exists() {
         return Err(BackendError::Unavailable(format!(
@@ -84,7 +122,8 @@ pub fn build_uml_invocation(
             kernel_args.push("rdinit=/bin/sh".into());
         } else if disk_is_populated {
             let fmt = disk_info.as_ref().map(|d| d.format.as_str()).unwrap_or("");
-            append_disk_args(&mut kernel_args, profile, disk_path, fmt);
+            let root_part = disk_info.as_ref().and_then(|d| d.root_partition);
+            append_disk_args(&mut kernel_args, profile, disk_path, fmt, root_part);
         } else {
             return Err(BackendError::InvalidConfig(
                 "Disk image masih kosong (sparse). Unduh Debian 12 + Docker atau impor image ext4 terlebih dahulu."
@@ -93,7 +132,8 @@ pub fn build_uml_invocation(
         }
     } else if disk_is_populated {
         let fmt = disk_info.as_ref().map(|d| d.format.as_str()).unwrap_or("");
-        append_disk_args(&mut kernel_args, profile, disk_path, fmt);
+        let root_part = disk_info.as_ref().and_then(|d| d.root_partition);
+        append_disk_args(&mut kernel_args, profile, disk_path, fmt, root_part);
     } else {
         return Err(BackendError::InvalidConfig(
             "Disk image masih kosong (sparse). Unduh Debian 12 + Docker atau impor image ext4 terlebih dahulu."
@@ -133,57 +173,15 @@ pub fn build_uml_invocation(
         ),
     ];
 
-    if profile.net_enabled && umnet_bin.exists() && passt_bin.exists() {
-        let guest_ip = if profile.guest_ip.trim().is_empty() {
-            "10.0.2.15"
-        } else {
-            profile.guest_ip.trim()
-        };
-        let gw_ip = if profile.gateway_ip.trim().is_empty() {
-            "10.0.2.2"
-        } else {
-            profile.gateway_ip.trim()
-        };
+    if profile.net_enabled {
         let mac = if profile.mac_address.trim().is_empty() {
             "02:00:00:00:00:01"
         } else {
             profile.mac_address.trim()
         };
-        let primary_dns = profile
-            .dns_servers
-            .split(',')
-            .map(str::trim)
-            .find(|s| !s.is_empty())
-            .unwrap_or("1.1.1.1");
-
-        let mut args = vec![
-            "--passt".into(),
-            passt_bin.to_string_lossy().into_owned(),
-            "--addr".into(),
-            guest_ip.into(),
-            "--mask".into(),
-            "24".into(),
-            "--gw".into(),
-            gw_ip.into(),
-            "--mac".into(),
-            mac.into(),
-            "--dns".into(),
-            primary_dns.into(),
-        ];
-        if profile.isolate_host_loopback {
-            args.push("--isolate-loopback".into());
-        }
-        if let Some(fwd_spec) = build_umnet_fwd_spec(&profile.port_forwards, profile.lan_expose) {
-            args.push("--fwd".into());
-            args.push(fwd_spec);
-        }
-        args.push("--".into());
-        args.push(kernel_bin.to_string_lossy().into_owned());
-        args.extend(kernel_args);
-        Ok((umnet_bin.to_string_lossy().into_owned(), args, envs))
-    } else {
-        Ok((kernel_bin.to_string_lossy().into_owned(), kernel_args, envs))
+        kernel_args.push(format!("vec0:transport=fd,fd=3,mac={mac}"));
     }
+    Ok((kernel_bin.to_string_lossy().into_owned(), kernel_args, envs))
 }
 
 fn append_disk_args(
@@ -191,9 +189,19 @@ fn append_disk_args(
     profile: &VmProfile,
     disk_path: &str,
     disk_format: &str,
+    root_partition: Option<u32>,
 ) {
     kernel_args.push(format!("ubd0={disk_path}"));
-    if disk_format == "GPT (raw)" || disk_format == "MBR (raw)" {
+    let explicit_root = profile
+        .cmdline
+        .split_whitespace()
+        .find(|tok| tok.starts_with("root=/dev/ubd"))
+        .map(str::to_owned);
+    if let Some(root_tok) = explicit_root {
+        kernel_args.push(root_tok);
+    } else if let Some(part) = root_partition {
+        kernel_args.push(format!("root=/dev/ubda{part}"));
+    } else if disk_format == "GPT (raw)" || disk_format == "MBR (raw)" {
         kernel_args.push("root=/dev/ubda1".into());
     } else {
         kernel_args.push("root=/dev/ubda".into());
@@ -206,11 +214,25 @@ fn append_disk_args(
         .split_whitespace()
         .find(|tok| tok.starts_with("init="))
         .map(str::to_owned);
-    if let Some(init_tok) = explicit_init {
+    if profile.init_mode == "systemd_fast"
+        && profile.auto_bootstrap
+        && profile.distro_id != "debian-12-uml-docker"
+    {
+        // Stage 1 runs in /bin/bash as PID 1, configures systemd drop-ins/units, then execs systemd.
+        kernel_args.push("init=/bin/bash".into());
+    } else if profile.init_mode == "openrc"
+        && profile.auto_bootstrap
+        && profile.distro_id != "debian-12-uml-docker"
+    {
+        // Stage 1 runs in /bin/sh as PID 1, configures OpenRC & inittab, then execs /sbin/init.
+        kernel_args.push("init=/bin/sh".into());
+    } else if let Some(init_tok) = explicit_init {
         kernel_args.push(init_tok);
     } else if profile.distro_id == "debian-12-uml-docker" {
         kernel_args.push("init=/umarm-init".into());
-    } else if profile.distro_id.starts_with("debian-") || profile.distro_id.starts_with("armbian-")
+    } else if profile.distro_id.starts_with("debian-")
+        || profile.distro_id.starts_with("armbian-")
+        || profile.distro_id.starts_with("custom-")
     {
         kernel_args.push("init=/bin/bash".into());
     } else {
@@ -219,6 +241,9 @@ fn append_disk_args(
 }
 
 fn needs_shell_bootstrap(profile: &VmProfile) -> bool {
+    if matches!(profile.init_mode.as_str(), "systemd_fast" | "openrc") {
+        return profile.auto_bootstrap && profile.distro_id != "debian-12-uml-docker";
+    }
     profile.auto_bootstrap
         && profile.distro_id != "debian-12-uml-docker"
         && !profile.cmdline.contains("init=/umarm-init")
@@ -229,7 +254,10 @@ pub fn sh_single_quote(s: &str) -> String {
 }
 
 pub fn detect_guest_shell_ready(saw_init: &mut bool, tail: &str) -> bool {
-    if tail.contains("Run /bin/") {
+    if tail.contains("Run /bin/")
+        || tail.contains("Run /usr/bin/")
+        || tail.contains("Run /sbin/")
+    {
         *saw_init = true;
     }
     if !*saw_init {
@@ -238,46 +266,7 @@ pub fn detect_guest_shell_ready(saw_init: &mut bool, tail: &str) -> bool {
     tail.ends_with("# ") || tail.ends_with(":/# ") || tail.ends_with("~ # ")
 }
 
-pub fn generate_uml_boot_script(
-    profile: &VmProfile,
-    net_enabled: bool,
-    shared_storage_active: bool,
-    cols: usize,
-    rows: usize,
-) -> String {
-    let safe_cols = cols.max(20);
-    let safe_rows = rows.max(8);
-    let hostname = if profile.hostname.trim().is_empty() {
-        "cinux"
-    } else {
-        profile.hostname.trim()
-    };
-    let q_hostname = sh_single_quote(hostname);
-
-    let mut s = format!(
-        "export HOME=/root\n\
-export PATH=/run/cinux-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n\
-export TERM=xterm-256color\n\
-export COLORTERM=truecolor\n\
-export LANG=C.UTF-8\n\
-mkdir -p /proc /sys /dev/pts /run /tmp /dev/shm 2>/dev/null || true\n\
-chmod 1777 /tmp /dev/shm 2>/dev/null || true\n\
-grep -q ' /proc ' /proc/mounts 2>/dev/null || mount -t proc proc /proc 2>/dev/null || true\n\
-grep -q ' /sys ' /proc/mounts 2>/dev/null || mount -t sysfs sysfs /sys 2>/dev/null || true\n\
-grep -q ' /dev/pts ' /proc/mounts 2>/dev/null || mount -t devpts devpts /dev/pts 2>/dev/null || true\n\
-grep -q ' /run ' /proc/mounts 2>/dev/null || mount -t tmpfs tmpfs /run 2>/dev/null || true\n\
-hostname {q_hostname} 2>/dev/null || true\n\
-_SZ=\"$(stty size 2>/dev/null || true)\"\n\
-if [ -z \"$_SZ\" ] || [ \"$_SZ\" = \"0 0\" ]; then\n\
-  stty cols {safe_cols} rows {safe_rows} 2>/dev/null || true\n\
-fi\n\
-[ -d /root ] && cd /root || true\n\
-if [ -n \"${{BASH_VERSION:-}}\" ]; then\n\
-  PS1='\\[\\e[1;32m\\]root@{hostname}\\[\\e[0m\\]:\\[\\e[1;34m\\]\\w\\[\\e[0m\\]# '\n\
-fi\n\
-ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || true\n"
-    );
-
+fn append_cinux_clip_install(s: &mut String) {
     s.push_str(
         r#"mkdir -p /run/cinux-bin 2>/dev/null || true
 cat <<'CINUX_CLIP_EOF' > /run/cinux-bin/cinux-clip
@@ -394,21 +383,31 @@ if [ -d /usr/local/bin ] && [ -w /usr/local/bin ]; then
 fi
 "#,
     );
+}
 
-    for line in profile.extra_env.lines() {
+fn append_extra_env_block(s: &mut String, extra_env: &str) {
+    for line in extra_env.lines() {
         let trimmed = line.trim();
         if let Some((k, v)) = trimmed.split_once('=') {
             let key = k.trim();
-            if !key.is_empty()
-                && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
+            if !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 s.push_str(&format!("export {key}={}\n", sh_single_quote(v)));
             }
         }
     }
+}
 
+fn append_shared_storage_block(
+    s: &mut String,
+    profile: &VmProfile,
+    shared_storage_active: bool,
+    banner_file: Option<&str>,
+) {
+    let sink = banner_file
+        .map(|f| format!(" >> {f}"))
+        .unwrap_or_default();
     if profile.shared_folder_enabled && shared_storage_active {
-        s.push_str(
+        s.push_str(&format!(
             "mkdir -p /mnt/cinux /sdcard /root 2>/dev/null || true\n\
 if ! grep -q ' /mnt/cinux ' /proc/mounts 2>/dev/null; then\n\
   mount -t hostfs hostfs /mnt/cinux 2>/dev/null || true\n\
@@ -419,17 +418,27 @@ if grep -q ' /mnt/cinux ' /proc/mounts 2>/dev/null; then\n\
   ln -sfn /mnt/cinux /root/cinux 2>/dev/null || true\n\
   rmdir /mnt/shared 2>/dev/null || true\n\
   ln -sfn /mnt/cinux /mnt/shared 2>/dev/null || true\n\
-  printf '\\033[1;36m[Cinux]\\033[0m Storage Android aktif: /mnt/cinux (shortcut: /sdcard/cinux, ~/cinux)\\n'\n\
+  printf '\\033[1;36m[Cinux]\\033[0m Storage Android aktif: /mnt/cinux (shortcut: /sdcard/cinux, ~/cinux)\\n'{sink}\n\
 else\n\
-  printf '\\033[1;33m[Cinux]\\033[0m Gagal mount /sdcard/cinux via hostfs (periksa izin storage Android).\\n'\n\
-fi\n",
-        );
+  printf '\\033[1;33m[Cinux]\\033[0m Gagal mount /sdcard/cinux via hostfs (periksa izin storage Android).\\n'{sink}\n\
+fi\n"
+        ));
     } else if profile.shared_folder_enabled {
-        s.push_str(
-            "printf '\\033[1;33m[Cinux]\\033[0m Storage /sdcard/cinux belum aktif — beri izin di tab VMs & Image.\\n'\n",
-        );
+        s.push_str(&format!(
+            "printf '\\033[1;33m[Cinux]\\033[0m Storage /sdcard/cinux belum aktif — beri izin di tab VM.\\n'{sink}\n"
+        ));
     }
+}
 
+fn append_network_block(
+    s: &mut String,
+    profile: &VmProfile,
+    net_enabled: bool,
+    banner_file: Option<&str>,
+) {
+    let sink = banner_file
+        .map(|f| format!(" >> {f}"))
+        .unwrap_or_default();
     if net_enabled {
         let guest_ip = if profile.guest_ip.trim().is_empty() {
             "10.0.2.15"
@@ -470,34 +479,339 @@ fi\n",
             "if ip link show vec0 >/dev/null 2>&1 || [ -d /sys/class/net/vec0 ]; then\n\
   ip link set vec0 up 2>/dev/null || ifconfig vec0 up 2>/dev/null || true\n\
   ip addr replace {guest_ip}/24 dev vec0 2>/dev/null || ip addr add {guest_ip}/24 dev vec0 2>/dev/null || true\n\
-  ip route replace default via {gw_ip} dev vec0 2>/dev/null || ip route add default via {gw_ip} 2>/dev/null || true\n\
+  ip route replace default via {gw_ip} dev vec0 2>/dev/null || ip route add default via {gw_ip} 2>/dev/null || true
+  echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+  if command -v iptables >/dev/null 2>&1; then
+    iptables -t nat -C POSTROUTING ! -o vec0 -s {gw_ip} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING ! -o vec0 -s {gw_ip} -j MASQUERADE 2>/dev/null || true
+    iptables -C FORWARD -i vec0 ! -o vec0 -s {gw_ip} -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i vec0 ! -o vec0 -s {gw_ip} -j ACCEPT 2>/dev/null || true
+    iptables -C FORWARD ! -i vec0 -o vec0 -d {gw_ip} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 ! -i vec0 -o vec0 -d {gw_ip} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || iptables -C FORWARD ! -i vec0 -o vec0 -d {gw_ip} -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 ! -i vec0 -o vec0 -d {gw_ip} -j ACCEPT 2>/dev/null || true
+  elif command -v nft >/dev/null 2>&1; then
+    nft add table ip cinux_fwd 2>/dev/null || true
+    nft 'add chain ip cinux_fwd postrouting {{ type nat hook postrouting priority 100; policy accept; }}' 2>/dev/null || true
+    nft 'add chain ip cinux_fwd forward {{ type filter hook forward priority 0; policy accept; }}' 2>/dev/null || true
+    nft flush chain ip cinux_fwd postrouting 2>/dev/null || true
+    nft flush chain ip cinux_fwd forward 2>/dev/null || true
+    nft add rule ip cinux_fwd postrouting 'oifname != \"vec0\"' ip saddr {gw_ip} masquerade 2>/dev/null || true
+    nft add rule ip cinux_fwd forward 'iifname \"vec0\"' 'oifname != \"vec0\"' ip saddr {gw_ip} accept 2>/dev/null || true
+    nft add rule ip cinux_fwd forward 'iifname != \"vec0\"' 'oifname \"vec0\"' ip daddr {gw_ip} ct state established,related accept 2>/dev/null || true
+  fi
   mkdir -p /etc 2>/dev/null || true\n\
   rm -f /etc/resolv.conf 2>/dev/null || true\n\
   printf '{dns_lines}' > /etc/resolv.conf 2>/dev/null || true\n\
   chmod 644 /etc/resolv.conf 2>/dev/null || true\n\
-  printf '\\033[1;32m[Cinux]\\033[0m Network aktif: vec0 {guest_ip}/24 -> GW {gw_ip} | DNS {dns_label}\\n'\n"
+  printf '\\033[1;32m[Cinux]\\033[0m Network aktif: vec0 {guest_ip}/24 -> GW {gw_ip} | DNS {dns_label}\\n'{sink}\n"
         ));
         if !fwd_label.is_empty() {
             s.push_str(&format!(
-                "  printf '\\033[1;36m[Cinux]\\033[0m Port forward ({bind_label}): {fwd_label}\\n'\n"
+                "  printf '\\033[1;36m[Cinux]\\033[0m Port forward ({bind_label}): {fwd_label}\\n'{sink}\n"
             ));
         }
-        s.push_str(
+        s.push_str(&format!(
             "else\n\
-  printf '\\033[1;33m[Cinux]\\033[0m Interface vec0 tidak ditemukan.\\n'\n\
-fi\n",
-        );
+  printf '\\033[1;33m[Cinux]\\033[0m Interface vec0 tidak ditemukan.\\n'{sink}\n\
+fi\n"
+        ));
     } else {
-        s.push_str(
-            "printf '\\033[1;33m[Cinux]\\033[0m Linux siap (mode offline - aktifkan Net di tab VMs & Image untuk internet).\\n'\n",
-        );
+        s.push_str(&format!(
+            "printf '\\033[1;33m[Cinux]\\033[0m Linux siap (mode offline - aktifkan Net di tab VM untuk internet).\\n'{sink}\n"
+        ));
     }
+}
 
+fn append_resize2fs_block(s: &mut String) {
+    s.push_str(
+        r#"if command -v resize2fs >/dev/null 2>&1; then
+  _rdev="$(awk '$2=="/"{print $1; exit}' /proc/mounts 2>/dev/null || true)"
+  case "$_rdev" in
+    /dev/ubd*) resize2fs "$_rdev" >/dev/null 2>&1 || true ;;
+  esac
+fi
+"#,
+    );
+}
+
+fn append_fstab_sanitizer(s: &mut String) {
+    s.push_str(
+        r#"  if [ -f /etc/fstab ]; then
+    [ -f /etc/fstab.cinux.orig ] || cp -p /etc/fstab /etc/fstab.cinux.orig 2>/dev/null || true
+    : > /etc/fstab.cinux.tmp
+    while IFS= read -r _fl || [ -n "$_fl" ]; do
+      set -f
+      set -- $_fl
+      set +f
+      if [ "$#" -lt 3 ]; then
+        printf '%s\n' "$_fl" >> /etc/fstab.cinux.tmp
+        continue
+      fi
+      case "$1" in
+        \#*)
+          printf '%s\n' "$_fl" >> /etc/fstab.cinux.tmp
+          continue
+          ;;
+      esac
+      _fdev="$1"; _fmp="$2"; _ffs="$3"; _fopts="${4:-defaults}"; _fdump="${5:-0}"
+      case "$_fmp" in
+        /|/boot|/boot/efi|/boot/firmware|/efi)
+          printf '# cinux-disabled: %s\n' "$_fl" >> /etc/fstab.cinux.tmp
+          continue
+          ;;
+      esac
+      case "$_ffs" in
+        vfat|fat|msdos|exfat|ntfs|ntfs3|swap|btrfs|xfs|f2fs|fuse*)
+          printf '# cinux-disabled: %s\n' "$_fl" >> /etc/fstab.cinux.tmp
+          continue
+          ;;
+      esac
+      case "$_fopts" in
+        *nofail*) ;;
+        *) _fopts="${_fopts},nofail" ;;
+      esac
+      printf '%s %s %s %s %s 0\n' "$_fdev" "$_fmp" "$_ffs" "$_fopts" "$_fdump" >> /etc/fstab.cinux.tmp
+    done < /etc/fstab
+    mv -f /etc/fstab.cinux.tmp /etc/fstab 2>/dev/null || true
+  fi
+"#,
+    );
+}
+
+fn append_profile_and_console_scripts(
+    s: &mut String,
+    profile: &VmProfile,
+    shared_storage_active: bool,
+    hostname: &str,
+    safe_cols: usize,
+    safe_rows: usize,
+) {
+    s.push_str(
+        "  cat <<'CINUX_PROF_EOF' > /etc/profile.d/99-cinux.sh\n\
+export HOME=/root\n\
+export PATH=/run/cinux-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n\
+export TERM=xterm-256color\n\
+export COLORTERM=truecolor\n\
+export LANG=C.UTF-8\n",
+    );
+    if profile.shared_folder_enabled && shared_storage_active {
+        s.push_str("export CINUX_STORAGE=/mnt/cinux\n");
+    }
+    append_extra_env_block(s, &profile.extra_env);
+    s.push_str(&format!(
+        "if [ -n \"${{BASH_VERSION:-}}\" ] || [ -n \"${{BB_ASH_VERSION:-}}\" ]; then\n\
+  PS1='\\[\\e[1;32m\\]root@{hostname}\\[\\e[0m\\]:\\[\\e[1;34m\\]\\w\\[\\e[0m\\]# '\n\
+fi\n\
+CINUX_PROF_EOF\n"
+    ));
+    s.push_str(&format!(
+        "  cat <<'CINUX_CON_SH_EOF' > /usr/local/sbin/cinux-console.sh\n\
+#!/bin/sh\n\
+stty isig icanon echo 2>/dev/null || true\n\
+_sz=\"$(stty size 2>/dev/null || true)\"\n\
+if [ -z \"$_sz\" ] || [ \"$_sz\" = \"0 0\" ]; then\n\
+  stty cols {safe_cols} rows {safe_rows} 2>/dev/null || true\n\
+fi\n\
+[ -f /run/cinux-banner.txt ] && cat /run/cinux-banner.txt\n\
+[ -f /etc/profile.d/99-cinux.sh ] && . /etc/profile.d/99-cinux.sh\n\
+cd /root 2>/dev/null || true\n\
+if [ -x /bin/bash ]; then\n\
+  exec /bin/bash -l\n\
+fi\n\
+exec /bin/sh -l\n\
+CINUX_CON_SH_EOF\n\
+  chmod 755 /usr/local/sbin/cinux-console.sh 2>/dev/null || true\n"
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_cinux_setup_script(
+    s: &mut String,
+    profile: &VmProfile,
+    net_enabled: bool,
+    shared_storage_active: bool,
+    host_epoch: u64,
+    utc_str: &str,
+    mode_banner: &str,
+) {
+    s.push_str(
+        "  cat <<'CINUX_SETUP_EOF' > /usr/local/sbin/cinux-setup.sh\n\
+#!/bin/sh\n\
+export PATH=/run/cinux-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n\
+mkdir -p /dev/pts /dev/shm /run 2>/dev/null || true\n\
+chmod 1777 /dev/shm 2>/dev/null || true\n\
+grep -q ' /dev/pts ' /proc/mounts 2>/dev/null || mount -t devpts devpts /dev/pts 2>/dev/null || true\n\
+grep -q ' /dev/shm ' /proc/mounts 2>/dev/null || mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true\n\
+: > /run/cinux-banner.txt\n",
+    );
+    append_resize2fs_block(s);
+    s.push_str("ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || true\n");
+    append_cinux_clip_install(s);
+    append_extra_env_block(s, &profile.extra_env);
+    if host_epoch >= 1_700_000_000 {
+        s.push_str(&format!(
+            "_now=\"$(date +%s 2>/dev/null || echo 0)\"\n\
+if [ \"$_now\" -lt {host_epoch} ] 2>/dev/null; then\n\
+  date -u -s \"@{host_epoch}\" >/dev/null 2>&1 || date -u -s \"{utc_str}\" >/dev/null 2>&1 || true\n\
+fi\n"
+        ));
+    }
+    append_shared_storage_block(
+        s,
+        profile,
+        shared_storage_active,
+        Some("/run/cinux-banner.txt"),
+    );
+    append_network_block(s, profile, net_enabled, Some("/run/cinux-banner.txt"));
+    s.push_str("printf '\\033[1;36m[Cinux]\\033[0m Waktu sistem: %s\\n' \"$(date -u '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || true)\" >> /run/cinux-banner.txt\n");
+    s.push_str(&format!(
+        "printf '\\033[1;32m[Cinux]\\033[0m {mode_banner}\\n' >> /run/cinux-banner.txt\n"
+    ));
     let startup = profile.startup_cmd.trim();
     if !startup.is_empty() {
         s.push_str(&format!("{startup}\n"));
     }
+    s.push_str(
+        "CINUX_SETUP_EOF\n\
+  chmod 755 /usr/local/sbin/cinux-setup.sh 2>/dev/null || true\n",
+    );
+}
 
+#[allow(clippy::too_many_arguments)]
+fn generate_openrc_body(
+    profile: &VmProfile,
+    net_enabled: bool,
+    shared_storage_active: bool,
+    hostname: &str,
+    q_hostname: &str,
+    safe_cols: usize,
+    safe_rows: usize,
+    host_epoch: u64,
+    utc_str: &str,
+) -> String {
+    let mut s = String::new();
+    s.push_str("if [ -x /sbin/openrc ] && [ -x /sbin/init ] && [ -w /etc ]; then\n");
+    s.push_str(&format!(
+        "  printf '%s\\n' {q_hostname} > /etc/hostname 2>/dev/null || true\n\
+  mkdir -p /etc/profile.d /usr/local/sbin /etc/init.d /etc/runlevels/sysinit /etc/runlevels/boot /etc/runlevels/default /etc/runlevels/shutdown 2>/dev/null || true\n"
+    ));
+    append_fstab_sanitizer(&mut s);
+    s.push_str(
+        r##"  if [ -f /etc/rc.conf ]; then
+    _in_cinux=0
+    : > /etc/rc.conf.cinux.tmp
+    while IFS= read -r _rl || [ -n "$_rl" ]; do
+      case "$_rl" in
+        "# cinux-rc-begin") _in_cinux=1; continue ;;
+        "# cinux-rc-end") _in_cinux=0; continue ;;
+      esac
+      [ "$_in_cinux" -eq 0 ] && printf '%s\n' "$_rl" >> /etc/rc.conf.cinux.tmp
+    done < /etc/rc.conf
+    mv -f /etc/rc.conf.cinux.tmp /etc/rc.conf 2>/dev/null || true
+  fi
+  cat <<'CINUX_RC_CONF_EOF' >> /etc/rc.conf
+# cinux-rc-begin
+rc_sys="uml"
+rc_interactive="NO"
+rc_depend_strict="NO"
+rc_cgroup_mode="unified"
+# cinux-rc-end
+CINUX_RC_CONF_EOF
+"##,
+    );
+    append_profile_and_console_scripts(
+        &mut s,
+        profile,
+        shared_storage_active,
+        hostname,
+        safe_cols,
+        safe_rows,
+    );
+    append_cinux_setup_script(
+        &mut s,
+        profile,
+        net_enabled,
+        shared_storage_active,
+        host_epoch,
+        utc_str,
+        "Mode OpenRC aktif (PID 1: init + openrc) — cek layanan: rc-status / rc-service",
+    );
+    s.push_str(
+        r#"  cat <<'CINUX_ORC_SETUP_EOF' > /etc/init.d/cinux-setup
+#!/sbin/openrc-run
+description="Cinux Network, Storage, Clock and Clipboard Setup"
+
+depend() {
+  need localmount
+  use loopback
+  after bootmisc localmount loopback
+  provide net
+}
+
+start() {
+  ebegin "Starting Cinux environment (vec0, /sdcard/cinux, clock)"
+  /usr/local/sbin/cinux-setup.sh
+  eend $?
+}
+CINUX_ORC_SETUP_EOF
+  chmod 755 /etc/init.d/cinux-setup 2>/dev/null || true
+  for _rl in sysinit boot default; do
+    for _bad in hwclock swclock modules modloop hwdrivers keymaps consolefont swap networking fsck mdev udev udev-trigger udev-settle cloud-init-local cloud-init cloud-config cloud-final; do
+      rm -f "/etc/runlevels/$_rl/$_bad" 2>/dev/null || true
+    done
+  done
+  for _svc in devfs dmesg cgroups; do
+    [ -e "/etc/init.d/$_svc" ] && ln -sfn "/etc/init.d/$_svc" "/etc/runlevels/sysinit/$_svc" 2>/dev/null || true
+  done
+  for _svc in procfs root localmount hostname loopback sysctl bootmisc cinux-setup; do
+    [ -e "/etc/init.d/$_svc" ] && ln -sfn "/etc/init.d/$_svc" "/etc/runlevels/boot/$_svc" 2>/dev/null || true
+  done
+  for _svc in local; do
+    [ -e "/etc/init.d/$_svc" ] && ln -sfn "/etc/init.d/$_svc" "/etc/runlevels/default/$_svc" 2>/dev/null || true
+  done
+  for _svc in killprocs mount-ro savecache; do
+    [ -e "/etc/init.d/$_svc" ] && ln -sfn "/etc/init.d/$_svc" "/etc/runlevels/shutdown/$_svc" 2>/dev/null || true
+  done
+  if [ -f /etc/inittab ] && [ ! -f /etc/inittab.cinux.orig ]; then
+    cp -p /etc/inittab /etc/inittab.cinux.orig 2>/dev/null || true
+  fi
+  cat <<'CINUX_INITTAB_EOF' > /etc/inittab
+::sysinit:/sbin/openrc sysinit
+::sysinit:/sbin/openrc boot
+::wait:/sbin/openrc default
+tty0::respawn:/usr/local/sbin/cinux-console.sh
+::ctrlaltdel:/sbin/reboot
+::shutdown:/sbin/openrc shutdown
+CINUX_INITTAB_EOF
+  rm -f /tmp/.tb 2>/dev/null || true
+  printf '\033[1;36m[Cinux]\033[0m Memulai OpenRC (mode OpenRC)...\n'
+  exec /sbin/init
+fi
+printf '\033[1;33m[Cinux]\033[0m OpenRC (/sbin/openrc) tidak ditemukan atau disk read-only — lanjut dengan Fast Shell.\n'
+"#,
+    );
+    s.push_str(&generate_fast_shell_body(
+        profile,
+        net_enabled,
+        shared_storage_active,
+        hostname,
+    ));
+    s
+}
+
+fn generate_fast_shell_body(
+    profile: &VmProfile,
+    net_enabled: bool,
+    shared_storage_active: bool,
+    hostname: &str,
+) -> String {
+    let mut s = String::new();
+    append_resize2fs_block(&mut s);
+    append_cinux_clip_install(&mut s);
+    append_extra_env_block(&mut s, &profile.extra_env);
+    append_shared_storage_block(&mut s, profile, shared_storage_active, None);
+    append_network_block(&mut s, profile, net_enabled, None);
+    s.push_str("printf '\\033[1;36m[Cinux]\\033[0m Waktu sistem: %s\\n' \"$(date -u '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || true)\"\n");
+    let startup = profile.startup_cmd.trim();
+    if !startup.is_empty() {
+        s.push_str(&format!("{startup}\n"));
+    }
     s.push_str(&format!(
         "rm -f /tmp/.tb 2>/dev/null || true\n\
 [ -c /dev/tty0 ] || mknod -m 600 /dev/tty0 c 4 0 2>/dev/null || true\n\
@@ -517,6 +831,297 @@ if [ \"$$\" -eq 1 ] && [ -c /dev/tty0 ] && command -v setsid >/dev/null 2>&1; th
     while sleep 3600; do :; done </dev/null >/dev/null 2>&1\n\
   fi\n\
 fi\n"
+    ));
+    s
+}
+
+pub fn generate_uml_boot_script(
+    profile: &VmProfile,
+    net_enabled: bool,
+    shared_storage_active: bool,
+    cols: usize,
+    rows: usize,
+) -> String {
+    generate_uml_boot_script_with_epoch(
+        profile,
+        net_enabled,
+        shared_storage_active,
+        cols,
+        rows,
+        current_unix_epoch(),
+    )
+}
+
+pub fn generate_uml_boot_script_with_epoch(
+    profile: &VmProfile,
+    net_enabled: bool,
+    shared_storage_active: bool,
+    cols: usize,
+    rows: usize,
+    host_epoch: u64,
+) -> String {
+    let safe_cols = cols.max(20);
+    let safe_rows = rows.max(8);
+    let hostname = if profile.hostname.trim().is_empty() {
+        "cinux"
+    } else {
+        profile.hostname.trim()
+    };
+    let q_hostname = sh_single_quote(hostname);
+    let utc_str = format_utc_datetime(host_epoch);
+
+    let mut s = format!(
+        "export HOME=/root\n\
+export PATH=/run/cinux-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n\
+export TERM=xterm-256color\n\
+export COLORTERM=truecolor\n\
+export LANG=C.UTF-8\n\
+mkdir -p /proc /sys /dev/pts /run /tmp /dev/shm 2>/dev/null || true\n\
+chmod 1777 /tmp /dev/shm 2>/dev/null || true\n\
+grep -q ' /proc ' /proc/mounts 2>/dev/null || mount -t proc proc /proc 2>/dev/null || true\n\
+grep -q ' /sys ' /proc/mounts 2>/dev/null || mount -t sysfs sysfs /sys 2>/dev/null || true\n\
+grep -q ' /dev/pts ' /proc/mounts 2>/dev/null || mount -t devpts devpts /dev/pts 2>/dev/null || true\n\
+grep -q ' /run ' /proc/mounts 2>/dev/null || mount -t tmpfs tmpfs /run 2>/dev/null || true\n\
+hostname {q_hostname} 2>/dev/null || true\n"
+    );
+    if host_epoch >= 1_700_000_000 {
+        s.push_str(&format!(
+            "date -u -s \"@{host_epoch}\" >/dev/null 2>&1 || date -u -s \"{utc_str}\" >/dev/null 2>&1 || true\n"
+        ));
+    }
+    s.push_str(&format!(
+        "_SZ=\"$(stty size 2>/dev/null || true)\"\n\
+if [ -z \"$_SZ\" ] || [ \"$_SZ\" = \"0 0\" ]; then\n\
+  stty cols {safe_cols} rows {safe_rows} 2>/dev/null || true\n\
+fi\n\
+[ -d /root ] && cd /root || true\n\
+if [ -n \"${{BASH_VERSION:-}}\" ]; then\n\
+  PS1='\\[\\e[1;32m\\]root@{hostname}\\[\\e[0m\\]:\\[\\e[1;34m\\]\\w\\[\\e[0m\\]# '\n\
+fi\n\
+ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || true\n"
+    ));
+
+    if profile.init_mode == "openrc" {
+        s.push_str(&generate_openrc_body(
+            profile,
+            net_enabled,
+            shared_storage_active,
+            hostname,
+            &q_hostname,
+            safe_cols,
+            safe_rows,
+            host_epoch,
+            &utc_str,
+        ));
+        return s;
+    }
+
+    if profile.init_mode != "systemd_fast" {
+        s.push_str(&generate_fast_shell_body(
+            profile,
+            net_enabled,
+            shared_storage_active,
+            hostname,
+        ));
+        return s;
+    }
+
+    let guest_ip = if profile.guest_ip.trim().is_empty() {
+        "10.0.2.15"
+    } else {
+        profile.guest_ip.trim()
+    };
+    let gw_ip = if profile.gateway_ip.trim().is_empty() {
+        "10.0.2.2"
+    } else {
+        profile.gateway_ip.trim()
+    };
+    let dns_list: Vec<&str> = profile
+        .dns_servers
+        .split(',')
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .collect();
+    let dns_networkd = if dns_list.is_empty() {
+        "DNS=1.1.1.1\nDNS=8.8.8.8\n".to_string()
+    } else {
+        dns_list.iter().map(|d| format!("DNS={d}\n")).collect()
+    };
+
+    s.push_str(
+        "_SD_BIN=\"\"\n\
+if [ -x /lib/systemd/systemd ]; then\n\
+  _SD_BIN=/lib/systemd/systemd\n\
+elif [ -x /usr/lib/systemd/systemd ]; then\n\
+  _SD_BIN=/usr/lib/systemd/systemd\n\
+fi\n\
+if [ -n \"$_SD_BIN\" ] && [ -w /etc ]; then\n",
+    );
+    s.push_str(&format!(
+        "  printf '%s\\n' {q_hostname} > /etc/hostname 2>/dev/null || true\n\
+  mkdir -p /etc/systemd/system.conf.d /etc/systemd/journald.conf.d /etc/systemd/network /etc/systemd/system/multi-user.target.wants /etc/systemd/system-generators /etc/udev/rules.d /etc/profile.d /usr/local/sbin 2>/dev/null || true\n\
+  ln -sfn /dev/null /etc/systemd/system-generators/systemd-gpt-auto-generator 2>/dev/null || true\n\
+  cat <<'CINUX_UDEV_EOF' > /etc/udev/rules.d/60-cinux-ubd.rules\n\
+KERNEL==\"ubd*\", ENV{{DEVTYPE}}==\"disk|partition\", IMPORT{{builtin}}=\"blkid\"\n\
+KERNEL==\"ubd*\", ENV{{ID_FS_UUID_ENC}}==\"?*\", SYMLINK+=\"disk/by-uuid/$env{{ID_FS_UUID_ENC}}\"\n\
+KERNEL==\"ubd*\", ENV{{ID_PART_ENTRY_UUID}}==\"?*\", SYMLINK+=\"disk/by-partuuid/$env{{ID_PART_ENTRY_UUID}}\"\n\
+KERNEL==\"ubd*\", ENV{{ID_FS_LABEL_ENC}}==\"?*\", SYMLINK+=\"disk/by-label/$env{{ID_FS_LABEL_ENC}}\"\n\
+CINUX_UDEV_EOF\n\
+  cat <<'CINUX_SD_SYS_EOF' > /etc/systemd/system.conf.d/cinux.conf\n\
+[Manager]\n\
+DefaultTimeoutStartSec=10s\n\
+DefaultTimeoutStopSec=5s\n\
+DefaultDeviceTimeoutSec=10s\n\
+CINUX_SD_SYS_EOF\n\
+  cat <<'CINUX_SD_JRN_EOF' > /etc/systemd/journald.conf.d/cinux.conf\n\
+[Journal]\n\
+Storage=volatile\n\
+RuntimeMaxUse=8M\n\
+Compress=no\n\
+CINUX_SD_JRN_EOF\n"
+    ));
+    append_fstab_sanitizer(&mut s);
+    s.push_str("  rm -f /root/.not_logged_in_yet /etc/profile.d/cinux.sh 2>/dev/null || true\n");
+    if host_epoch >= 1_700_000_000 {
+        s.push_str(&format!(
+            "  [ -f /etc/fake-hwclock.data ] && printf '%s\\n' '{utc_str}' > /etc/fake-hwclock.data 2>/dev/null || true\n"
+        ));
+    }
+
+    if net_enabled {
+        s.push_str(&format!(
+            "  cat <<'CINUX_SD_NET_EOF' > /etc/systemd/network/10-cinux-vec0.network\n\
+[Match]\n\
+Name=vec0\n\
+\n\
+[Network]\n\
+Address={guest_ip}/24\n\
+Gateway={gw_ip}\n\
+{dns_networkd}ConfigureWithoutCarrier=yes\n\
+CINUX_SD_NET_EOF\n"
+        ));
+    } else {
+        s.push_str("  rm -f /etc/systemd/network/10-cinux-vec0.network 2>/dev/null || true\n");
+    }
+
+    append_profile_and_console_scripts(
+        &mut s,
+        profile,
+        shared_storage_active,
+        hostname,
+        safe_cols,
+        safe_rows,
+    );
+    append_cinux_setup_script(
+        &mut s,
+        profile,
+        net_enabled,
+        shared_storage_active,
+        host_epoch,
+        &utc_str,
+        "Mode Systemd Fast aktif (PID 1: systemd) — cek layanan: systemctl status",
+    );
+    s.push_str(
+        r#"  cat <<'CINUX_EMERG_SH_EOF' > /usr/local/sbin/cinux-emergency.sh
+#!/bin/sh
+stty isig icanon echo 2>/dev/null || true
+[ -x /usr/local/sbin/cinux-setup.sh ] && /usr/local/sbin/cinux-setup.sh >/dev/null 2>&1 || true
+printf '\n\033[1;33m[Cinux]\033[0m systemd masuk emergency mode — cek unit gagal: systemctl --failed\n'
+if [ -x /bin/bash ]; then
+  exec /bin/bash -i
+fi
+exec /bin/sh -i
+CINUX_EMERG_SH_EOF
+  chmod 755 /usr/local/sbin/cinux-emergency.sh 2>/dev/null || true
+  cat <<'CINUX_SVC_SETUP_EOF' > /etc/systemd/system/cinux-setup.service
+[Unit]
+Description=Cinux Network, Storage and Clipboard Setup
+After=local-fs.target systemd-tmpfiles-setup.service
+Before=cinux-console.service network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/cinux-setup.sh
+
+[Install]
+WantedBy=multi-user.target
+CINUX_SVC_SETUP_EOF
+  cat <<'CINUX_SVC_CON_EOF' > /etc/systemd/system/cinux-console.service
+[Unit]
+Description=Cinux Interactive Root Console on tty0
+After=cinux-setup.service
+Wants=cinux-setup.service
+
+[Service]
+Type=simple
+WorkingDirectory=/root
+StandardInput=tty-force
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/tty0
+TTYReset=no
+TTYVHangup=no
+TTYVTDisallocate=no
+KillMode=process
+IgnoreSIGPIPE=no
+SendSIGHUP=yes
+Restart=always
+RestartSec=1
+Environment=HOME=/root
+Environment=TERM=xterm-256color
+Environment=COLORTERM=truecolor
+Environment=LANG=C.UTF-8
+Environment=PATH=/run/cinux-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/local/sbin/cinux-console.sh
+
+[Install]
+WantedBy=multi-user.target
+CINUX_SVC_CON_EOF
+  cat <<'CINUX_SVC_EMERG_EOF' > /etc/systemd/system/emergency.service
+[Unit]
+Description=Cinux Emergency Root Shell (no sulogin lock)
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root
+StandardInput=tty-force
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/tty0
+TTYReset=no
+TTYVHangup=no
+TTYVTDisallocate=no
+Environment=HOME=/root
+Environment=TERM=xterm-256color
+Environment=COLORTERM=truecolor
+Environment=LANG=C.UTF-8
+Environment=PATH=/run/cinux-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/local/sbin/cinux-emergency.sh
+CINUX_SVC_EMERG_EOF
+  ln -sfn /etc/systemd/system/cinux-setup.service /etc/systemd/system/multi-user.target.wants/cinux-setup.service 2>/dev/null || true
+  ln -sfn /etc/systemd/system/cinux-console.service /etc/systemd/system/multi-user.target.wants/cinux-console.service 2>/dev/null || true
+  if [ -L /etc/systemd/system/systemd-timesyncd.service ] && [ "$(readlink /etc/systemd/system/systemd-timesyncd.service 2>/dev/null || true)" = "/dev/null" ]; then
+    rm -f /etc/systemd/system/systemd-timesyncd.service 2>/dev/null || true
+  fi
+  for _u in systemd-networkd-wait-online.service NetworkManager-wait-online.service systemd-udev-settle.service fake-hwclock.service serial-getty@ttyS0.service serial-getty@ttyAMA0.service serial-getty@hvc0.service getty@tty1.service console-getty.service apt-daily.timer apt-daily-upgrade.timer e2scrub_all.timer fstrim.timer dpkg-db-backup.timer man-db.timer systemd-fsck-root.service systemd-fsck@.service systemd-remount-fs.service boot-efi.mount efi.mount boot.mount getty@tty0.service armbian-zram-config.service armbian-ramlog.service armbian-hardware-optimize.service armbian-hardware-monitor.service armbian-led-state.service armbian-firstrun.service armbian-firstrun-config.service cloud-init-local.service cloud-init.service cloud-config.service cloud-final.service ModemManager.service bluetooth.service wpa_supplicant.service udisks2.service upower.service fwupd.service; do
+    ln -sfn /dev/null "/etc/systemd/system/$_u" 2>/dev/null || true
+  done
+  rm -f /tmp/.tb 2>/dev/null || true
+  printf '\033[1;36m[Cinux]\033[0m Memulai systemd (mode Systemd Fast)...\n'
+  exec "$_SD_BIN" --unit=multi-user.target
+fi
+printf '\033[1;33m[Cinux]\033[0m systemd tidak ditemukan atau disk read-only — lanjut dengan Fast Shell.\n'
+"#,
+    );
+    s.push_str(&generate_fast_shell_body(
+        profile,
+        net_enabled,
+        shared_storage_active,
+        hostname,
     ));
     s
 }
@@ -578,14 +1183,11 @@ impl VmBackend for UmlBackend {
             &self.data_dir,
             effective_shared_dir,
         )?;
-        let net_mode = if program.ends_with("libuml_umnet.so") {
-            "umnet+passt"
-        } else {
-            "offline"
-        };
+        let net_enabled = profile.net_enabled;
+        let net_mode = if net_enabled { "rust-nat" } else { "offline" };
         let boot_script = generate_uml_boot_script(
             profile,
-            net_mode == "umnet+passt",
+            net_enabled,
             effective_shared_dir.is_some(),
             cols,
             rows,
@@ -599,7 +1201,7 @@ impl VmBackend for UmlBackend {
             )
             .into_bytes(),
         );
-        if net_mode == "umnet+passt" {
+        if net_enabled {
             let bind_label = if profile.lan_expose {
                 "0.0.0.0 LAN"
             } else {
@@ -609,9 +1211,24 @@ impl VmBackend for UmlBackend {
                 .ok()
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "none".into());
+            let guest_ip = if profile.guest_ip.trim().is_empty() {
+                "10.0.2.15"
+            } else {
+                profile.guest_ip.trim()
+            };
+            let gw_ip = if profile.gateway_ip.trim().is_empty() {
+                "10.0.2.2"
+            } else {
+                profile.gateway_ip.trim()
+            };
+            let dns_label = if profile.dns_servers.trim().is_empty() {
+                "1.1.1.1, 8.8.8.8"
+            } else {
+                profile.dns_servers.trim()
+            };
             let _ = tx_out.send(
                 format!(
-                    "\x1b[1;36m[Net]\x1b[0m Port forward ({bind_label}): {fwd_label}\r\n\x1b[1;36m[Net]\x1b[0m Guest iface: vec0 (IP 10.0.2.15/24, GW 10.0.2.2, DNS 1.1.1.1)\r\n"
+                    "\x1b[1;36m[Net]\x1b[0m Port forward ({bind_label}): {fwd_label}\r\n\x1b[1;36m[Net]\x1b[0m Guest iface: vec0 (IP {guest_ip}/24, GW {gw_ip}, DNS {dns_label}, Full-Cone NAT)\r\n"
                 )
                 .into_bytes(),
             );
@@ -619,10 +1236,28 @@ impl VmBackend for UmlBackend {
         if let Ok(mut sz) = self.latest_size.lock() {
             *sz = (cols, rows);
         }
+        let net_pair = if net_enabled {
+            Some(create_uml_net_socketpair()?)
+        } else {
+            None
+        };
+        let inherit_fd = net_pair
+            .as_ref()
+            .map(|(_, guest_fd)| (guest_fd.as_raw_fd(), 3));
+
         let proc = if needs_shell_bootstrap(profile) {
             let (tx_pty, rx_pty) = std::sync::mpsc::channel::<Vec<u8>>();
             // Keep acquire_ctty=false so libuml_kernel.so's winch_thread can acquire TIOCSCTTY for SIGWINCH.
-            let proc = PtyProcess::spawn_with_ctty(&program, &args, &envs, cols, rows, tx_pty, false)?;
+            let proc = PtyProcess::spawn_with_options(
+                &program,
+                &args,
+                &envs,
+                cols,
+                rows,
+                tx_pty,
+                false,
+                inherit_fd,
+            )?;
             let mut writer_opt = Some(proc.clone_writer()?);
             let latest_size = Arc::clone(&self.latest_size);
             let _ = std::thread::Builder::new()
@@ -668,8 +1303,31 @@ impl VmBackend for UmlBackend {
                 });
             proc
         } else {
-            PtyProcess::spawn_with_ctty(&program, &args, &envs, cols, rows, tx_out, false)?
+            PtyProcess::spawn_with_options(
+                &program,
+                &args,
+                &envs,
+                cols,
+                rows,
+                tx_out,
+                false,
+                inherit_fd,
+            )?
         };
+        if let Some((host_fd, guest_fd)) = net_pair {
+            drop(guest_fd);
+            let net_cfg = UmlNetConfig::from_profile(profile);
+            match UmlNetBridge::start(host_fd, net_cfg) {
+                Ok(bridge) => {
+                    self.net_bridge = Some(bridge);
+                }
+                Err(e) => {
+                    let mut p = proc;
+                    p.stop();
+                    return Err(BackendError::Io(e));
+                }
+            }
+        }
         self.proc = Some(proc);
         Ok(())
     }
@@ -699,6 +1357,9 @@ impl VmBackend for UmlBackend {
             let deadline = Instant::now() + Duration::from_millis(900);
             while Instant::now() < deadline {
                 if p.try_wait() {
+                    if let Some(mut bridge) = self.net_bridge.take() {
+                        bridge.stop();
+                    }
                     cleanup_orphan_uml_processes();
                     return;
                 }
@@ -707,6 +1368,9 @@ impl VmBackend for UmlBackend {
             p.stop();
             cleanup_orphan_uml_processes();
         }
+        if let Some(mut bridge) = self.net_bridge.take() {
+            bridge.stop();
+        }
     }
 
     fn state(&self) -> VmState {
@@ -714,5 +1378,17 @@ impl VmBackend for UmlBackend {
             .as_ref()
             .map(|p| p.state())
             .unwrap_or(VmState::Stopped)
+    }
+
+    fn notify_network_changed(&mut self) {
+        if let Some(bridge) = &self.net_bridge {
+            bridge.notify_network_changed();
+        }
+    }
+
+    fn update_port_forwards(&mut self, targets: Vec<ForwardTarget>, lan_expose: bool) {
+        if let Some(bridge) = &self.net_bridge {
+            bridge.update_port_forwards(targets, lan_expose);
+        }
     }
 }

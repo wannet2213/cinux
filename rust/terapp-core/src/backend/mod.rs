@@ -3,6 +3,7 @@ pub mod kvm;
 pub mod local_diag;
 pub mod qemu;
 pub mod uml;
+pub mod uml_net;
 
 use crate::config::{BackendKind, VmProfile};
 use serde::{Deserialize, Serialize};
@@ -221,6 +222,8 @@ pub trait VmBackend: Send {
     fn take_avf_input(&mut self) -> Vec<u8> {
         Vec::new()
     }
+    fn notify_network_changed(&mut self) {}
+    fn update_port_forwards(&mut self, _targets: Vec<uml_net::ForwardTarget>, _lan_expose: bool) {}
 }
 
 pub struct PtyWriter {
@@ -292,6 +295,20 @@ impl PtyProcess {
         rows: usize,
         tx_out: Sender<Vec<u8>>,
         acquire_ctty: bool,
+    ) -> Result<Self, BackendError> {
+        Self::spawn_with_options(program, args, envs, cols, rows, tx_out, acquire_ctty, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_options(
+        program: &str,
+        args: &[String],
+        envs: &[(String, String)],
+        cols: usize,
+        rows: usize,
+        tx_out: Sender<Vec<u8>>,
+        acquire_ctty: bool,
+        inherit_fd: Option<(std::os::unix::io::RawFd, std::os::unix::io::RawFd)>,
     ) -> Result<Self, BackendError> {
         let master_raw =
             unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
@@ -377,8 +394,19 @@ impl PtyProcess {
                     libc::close(slave);
                 }
                 libc::close(master_raw);
+                let keep_fd = if let Some((src_fd, dst_fd)) = inherit_fd {
+                    if src_fd != dst_fd {
+                        libc::dup2(src_fd, dst_fd);
+                    }
+                    libc::fcntl(dst_fd, libc::F_SETFD, 0);
+                    Some(dst_fd)
+                } else {
+                    None
+                };
                 for fd in 3..max_fd {
-                    libc::close(fd);
+                    if keep_fd != Some(fd) {
+                        libc::close(fd);
+                    }
                 }
                 if envs.is_empty() {
                     libc::execv(c_prog.as_ptr(), arg_ptrs.as_ptr());

@@ -64,75 +64,72 @@ pub struct DistroCatalogEntry {
     pub downloaded: bool,
     #[serde(default)]
     pub local_path: Option<String>,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub allocated_bytes: u64,
+    #[serde(default)]
+    pub disk_format: String,
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default)]
+    pub custom: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomBaseEntry {
+    pub id: String,
+    pub name: String,
+    pub file_name: String,
+    pub created_at_epoch: u64,
+}
+
+impl CustomBaseEntry {
+    pub fn store_path(images_dir: &Path) -> PathBuf {
+        images_dir.join("custom_bases.json")
+    }
+
+    pub fn load_all(images_dir: &Path) -> Vec<CustomBaseEntry> {
+        let path = Self::store_path(images_dir);
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        serde_json::from_str::<Vec<CustomBaseEntry>>(&raw).unwrap_or_default()
+    }
+
+    pub fn save_all(images_dir: &Path, items: &[CustomBaseEntry]) -> std::io::Result<()> {
+        std::fs::create_dir_all(images_dir)?;
+        let path = Self::store_path(images_dir);
+        let tmp = images_dir.join("custom_bases.json.tmp");
+        let data = serde_json::to_string_pretty(items)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        std::fs::write(&tmp, data)?;
+        std::fs::rename(tmp, path)?;
+        Ok(())
+    }
 }
 
 pub fn builtin_distro_catalog() -> Vec<DistroCatalogEntry> {
     vec![
         DistroCatalogEntry {
-            id: "alpine-uml-instant".into(),
-            name: "Alpine Linux ARM64 (Instant Bundled Kernel 7.2)".into(),
-            family: "Alpine / UML ARM64".into(),
+            id: "alpine-openrc-arm64".into(),
+            name: "Alpine Linux 3.25 ARM64 (OpenRC Disk Bawaan)".into(),
+            family: "Alpine 3.25 / OpenRC".into(),
             arch: "arm64".into(),
-            version: "initramfs".into(),
+            version: "3.25.1 (ext4)".into(),
             download_url: None,
-            file_name: "initramfs-alpine.cpio.gz".into(),
-            default_cmdline: "rdinit=/bin/sh".into(),
+            file_name: "alpine-openrc-arm64.ext4".into(),
+            default_cmdline: "init=/bin/sh".into(),
             default_memory_mb: 512,
-            default_disk_mb: 64,
-            notes: "Boot instan offline dengan kernel Linux 7.2 ARM64 asli tanpa root atau KVM.".into(),
+            default_disk_mb: 1024,
+            notes: "Disk ext4 persisten bawaan (offline) dengan OpenRC (rc-service), apk, iproute2 & iptables di kernel Linux 7.2 ARM64.".into(),
             downloaded: false,
             local_path: None,
-        },
-        DistroCatalogEntry {
-            id: "debian-12-uml-docker".into(),
-            name: "Debian 12 Bookworm + Docker (ARM64 UML)".into(),
-            family: "Debian 12 / UML ARM64".into(),
-            arch: "arm64".into(),
-            version: "12 (bookworm)".into(),
-            download_url: Some(
-                "https://github.com/zalexdev/linux-um-arm64/releases/download/prebuilt-20260816/debian-docker.ext4.gz"
-                    .into(),
-            ),
-            file_name: "debian-docker.ext4.gz".into(),
-            default_cmdline: "init=/umarm-init".into(),
-            default_memory_mb: 1024,
-            default_disk_mb: 2048,
-            notes: "Image Debian 12 ARM64 siap pakai dengan Docker untuk kernel UML ARM64 (234 MiB terkompresi, diekstrak otomatis via Rust flate2).".into(),
-            downloaded: false,
-            local_path: None,
-        },
-        DistroCatalogEntry {
-            id: "armbian-bookworm-minimal".into(),
-            name: "Armbian Bookworm Minimal (ARM64 VM)".into(),
-            family: "Armbian / Debian 12".into(),
-            arch: "arm64".into(),
-            version: "bookworm".into(),
-            download_url: None,
-            file_name: "armbian-bookworm-arm64-virt.raw".into(),
-            default_cmdline: "console=ttyAMA0,115200 root=/dev/vda1 rw rootwait".into(),
-            default_memory_mb: 1024,
-            default_disk_mb: 4096,
-            notes: "Base Debian 12 dengan optimasi Armbian (uefi-arm64 / cloud). Siapkan via scripts/build-armbian-vm-image.sh atau impor file .img/.raw ext4 lokal.".into(),
-            downloaded: false,
-            local_path: None,
-        },
-        DistroCatalogEntry {
-            id: "debian-12-nocloud-arm64".into(),
-            name: "Debian 12 Bookworm NoCloud (ARM64 RAW)".into(),
-            family: "Debian 12".into(),
-            arch: "arm64".into(),
-            version: "12 (bookworm)".into(),
-            download_url: Some(
-                "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-arm64.raw"
-                    .into(),
-            ),
-            file_name: "debian-12-nocloud-arm64.raw".into(),
-            default_cmdline: "console=ttyAMA0,115200 root=/dev/vda1 rw rootwait".into(),
-            default_memory_mb: 1024,
-            default_disk_mb: 4096,
-            notes: "Image resmi Debian Bookworm ARM64 nocloud (login root tanpa cloud-init eksternal).".into(),
-            downloaded: false,
-            local_path: None,
+            size_bytes: 0,
+            allocated_bytes: 0,
+            disk_format: "ext4".into(),
+            builtin: true,
+            custom: false,
         },
         DistroCatalogEntry {
             id: "debian-13-nocloud-arm64".into(),
@@ -151,21 +148,103 @@ pub fn builtin_distro_catalog() -> Vec<DistroCatalogEntry> {
             notes: "Image resmi Debian Trixie ARM64 nocloud dengan paket terbaru.".into(),
             downloaded: false,
             local_path: None,
+            size_bytes: 0,
+            allocated_bytes: 0,
+            disk_format: String::new(),
+            builtin: false,
+            custom: false,
         },
         DistroCatalogEntry {
-            id: "custom-arm64".into(),
-            name: "Custom Armbian / Debian ARM64 Image".into(),
-            family: "Custom".into(),
+            id: "debian-12-nocloud-arm64".into(),
+            name: "Debian 12 Bookworm NoCloud (ARM64 RAW)".into(),
+            family: "Debian 12".into(),
             arch: "arm64".into(),
-            version: "local".into(),
-            download_url: None,
-            file_name: "custom-arm64.raw".into(),
-            default_cmdline: "console=ttyAMA0,115200 root=/dev/vda rw rootwait".into(),
-            default_memory_mb: 768,
-            default_disk_mb: 2048,
-            notes: "Impor image .img/.raw rootfs dan kernel Linux ARM64 virt buatan sendiri.".into(),
+            version: "12 (bookworm)".into(),
+            download_url: Some(
+                "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-arm64.raw"
+                    .into(),
+            ),
+            file_name: "debian-12-nocloud-arm64.raw".into(),
+            default_cmdline: "console=ttyAMA0,115200 root=/dev/vda1 rw rootwait".into(),
+            default_memory_mb: 1024,
+            default_disk_mb: 4096,
+            notes: "Image resmi Debian Bookworm ARM64 nocloud (login root tanpa cloud-init eksternal).".into(),
             downloaded: false,
             local_path: None,
+            size_bytes: 0,
+            allocated_bytes: 0,
+            disk_format: String::new(),
+            builtin: false,
+            custom: false,
+        },
+        DistroCatalogEntry {
+            id: "debian-sid-nocloud-arm64".into(),
+            name: "Debian Sid Unstable NoCloud (ARM64 RAW)".into(),
+            family: "Debian Sid".into(),
+            arch: "arm64".into(),
+            version: "sid (daily)".into(),
+            download_url: Some(
+                "https://cloud.debian.org/images/cloud/sid/daily/latest/debian-sid-nocloud-arm64-daily.raw"
+                    .into(),
+            ),
+            file_name: "debian-sid-nocloud-arm64-daily.raw".into(),
+            default_cmdline: "console=ttyAMA0,115200 root=/dev/vda1 rw rootwait".into(),
+            default_memory_mb: 1024,
+            default_disk_mb: 4096,
+            notes: "Build harian resmi Debian Sid (unstable) ARM64 dengan versi paket paling mutakhir.".into(),
+            downloaded: false,
+            local_path: None,
+            size_bytes: 0,
+            allocated_bytes: 0,
+            disk_format: String::new(),
+            builtin: false,
+            custom: false,
+        },
+        DistroCatalogEntry {
+            id: "debian-11-nocloud-arm64".into(),
+            name: "Debian 11 Bullseye NoCloud (ARM64 RAW)".into(),
+            family: "Debian 11".into(),
+            arch: "arm64".into(),
+            version: "11 (bullseye)".into(),
+            download_url: Some(
+                "https://cloud.debian.org/images/cloud/bullseye/latest/debian-11-nocloud-arm64.raw"
+                    .into(),
+            ),
+            file_name: "debian-11-nocloud-arm64.raw".into(),
+            default_cmdline: "console=ttyAMA0,115200 root=/dev/vda1 rw rootwait".into(),
+            default_memory_mb: 1024,
+            default_disk_mb: 4096,
+            notes: "Image resmi Debian Bullseye ARM64 untuk kompatibilitas paket lawas.".into(),
+            downloaded: false,
+            local_path: None,
+            size_bytes: 0,
+            allocated_bytes: 0,
+            disk_format: String::new(),
+            builtin: false,
+            custom: false,
+        },
+        DistroCatalogEntry {
+            id: "debian-12-uml-docker".into(),
+            name: "Debian 12 Bookworm + Docker (ARM64 UML)".into(),
+            family: "Debian 12 / UML ARM64".into(),
+            arch: "arm64".into(),
+            version: "12 (bookworm)".into(),
+            download_url: Some(
+                "https://github.com/zalexdev/linux-um-arm64/releases/download/prebuilt-20260816/debian-docker.ext4.gz"
+                    .into(),
+            ),
+            file_name: "debian-docker.ext4.gz".into(),
+            default_cmdline: "init=/umarm-init".into(),
+            default_memory_mb: 1024,
+            default_disk_mb: 2048,
+            notes: "Image Debian 12 ARM64 siap pakai dengan Docker untuk kernel UML ARM64 (234 MiB terkompresi, diekstrak otomatis via Rust flate2).".into(),
+            downloaded: false,
+            local_path: None,
+            size_bytes: 0,
+            allocated_bytes: 0,
+            disk_format: String::new(),
+            builtin: false,
+            custom: false,
         },
     ]
 }
@@ -176,6 +255,32 @@ pub const DEFAULT_GUEST_IP: &str = "10.0.2.15";
 pub const DEFAULT_GATEWAY_IP: &str = "10.0.2.2";
 pub const DEFAULT_DNS_SERVERS: &str = "1.1.1.1,8.8.8.8";
 pub const DEFAULT_MAC_ADDRESS: &str = "02:00:00:00:00:01";
+pub const DEFAULT_INIT_MODE: &str = "fast_shell";
+
+pub fn default_init_mode() -> String {
+    DEFAULT_INIT_MODE.to_string()
+}
+
+pub fn normalize_init_mode(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "fast_shell" | "shell" | "bash" => Ok("fast_shell".to_string()),
+        "systemd_fast" | "systemd" => Ok("systemd_fast".to_string()),
+        "openrc" | "openrc_fast" | "rc" => Ok("openrc".to_string()),
+        other => Err(format!(
+            "Mode init tidak valid: '{other}' (pilih 'fast_shell', 'systemd_fast', atau 'openrc')."
+        )),
+    }
+}
+
+pub fn default_init_mode_for_distro(distro_id: &str) -> String {
+    if distro_id == "alpine-openrc-arm64"
+        || (distro_id.starts_with("alpine-") && distro_id != "alpine-uml-instant")
+    {
+        "openrc".to_string()
+    } else {
+        default_init_mode()
+    }
+}
 
 pub fn default_port_forwards() -> String {
     DEFAULT_PORT_FORWARDS.to_string()
@@ -320,6 +425,7 @@ pub struct VmSettingsUpdate {
     pub disk_readonly: Option<bool>,
     pub shared_folder_enabled: Option<bool>,
     pub auto_bootstrap: Option<bool>,
+    pub init_mode: Option<String>,
     pub extra_env: Option<String>,
     pub startup_cmd: Option<String>,
     pub clear_kernel: Option<bool>,
@@ -330,12 +436,16 @@ pub struct VmSettingsUpdate {
 pub struct PortForwardRule {
     pub host_start: u16,
     pub host_end: u16,
+    pub target_ip: Option<std::net::Ipv4Addr>,
     pub guest_start: u16,
     pub guest_end: u16,
 }
 
 impl PortForwardRule {
     pub fn to_passt_token(&self) -> String {
+        if let Some(ip) = self.target_ip {
+            return format!("{}:{}:{}", self.host_start, ip, self.guest_start);
+        }
         if self.host_start == self.host_end {
             if self.host_start == self.guest_start {
                 self.host_start.to_string()
@@ -390,49 +500,128 @@ fn parse_port_span(part: &str, token: &str) -> Result<(u16, u16), String> {
 }
 
 pub fn parse_port_forward_rules(raw: &str) -> Result<Vec<PortForwardRule>, String> {
-    let mut rules = Vec::new();
+    let mut rules: Vec<PortForwardRule> = Vec::new();
+    let mut used_host_ports: std::collections::HashSet<u16> = std::collections::HashSet::new();
     for piece in raw.split(',') {
         let token = piece.trim();
         if token.is_empty() {
             continue;
         }
-        let (host_part, guest_part) = if let Some((h, g)) = token.split_once(':') {
-            if g.contains(':') {
-                return Err(format!("Format port tidak valid: '{token}'."));
+        let parts: Vec<&str> = token.split(':').map(str::trim).collect();
+        let rule = match parts.as_slice() {
+            [single] => {
+                let (host_start, host_end) = parse_port_span(single, token)?;
+                if host_start < 1024 {
+                    return Err(format!(
+                        "Port host {host_start} tidak diizinkan (< 1024 butuh root di Android). Gunakan format host:guest, mis. 8080:{host_start}."
+                    ));
+                }
+                PortForwardRule {
+                    host_start,
+                    host_end,
+                    target_ip: None,
+                    guest_start: host_start,
+                    guest_end: host_end,
+                }
             }
-            (h.trim(), g.trim())
-        } else {
-            (token, token)
+            [host_part, guest_part] => {
+                let (host_start, host_end) = parse_port_span(host_part, token)?;
+                let (guest_start, guest_end) = parse_port_span(guest_part, token)?;
+                if (host_end - host_start) != (guest_end - guest_start) {
+                    return Err(format!(
+                        "Jumlah port host dan guest tidak sama pada '{token}'."
+                    ));
+                }
+                if host_start < 1024 {
+                    return Err(format!(
+                        "Port host {host_start} tidak diizinkan (< 1024 butuh root di Android). Gunakan format host:guest, mis. 8080:{host_start}."
+                    ));
+                }
+                if guest_start == 0 {
+                    return Err(format!("Port guest tidak boleh 0 pada '{token}'."));
+                }
+                PortForwardRule {
+                    host_start,
+                    host_end,
+                    target_ip: None,
+                    guest_start,
+                    guest_end,
+                }
+            }
+            [host_part, ip_part, target_part] => {
+                if host_part.contains('-') || target_part.contains('-') {
+                    return Err(format!(
+                        "Rentang port tidak didukung untuk pengalihan IP:Port pada '{token}'."
+                    ));
+                }
+                let host_port = host_part
+                    .parse::<u16>()
+                    .map_err(|_| format!("Port host tidak valid pada '{token}'."))?;
+                if host_port < 1024 {
+                    return Err(format!(
+                        "Port host {host_port} tidak diizinkan (< 1024 butuh root di Android). Gunakan format host:IP:port, mis. 8081:{ip_part}:{target_part}."
+                    ));
+                }
+                let ip_str = validate_ipv4(ip_part, "Target IP")?;
+                let ip: std::net::Ipv4Addr = ip_str
+                    .parse()
+                    .map_err(|_| format!("Target IP tidak valid pada '{token}'."))?;
+                if ip.is_multicast() || ip.is_broadcast() {
+                    return Err(format!(
+                        "Target IP tidak boleh multicast atau broadcast pada '{token}'."
+                    ));
+                }
+                let target_port = target_part
+                    .parse::<u16>()
+                    .map_err(|_| format!("Port target tidak valid pada '{token}'."))?;
+                if target_port == 0 {
+                    return Err(format!("Port target tidak boleh 0 pada '{token}'."));
+                }
+                PortForwardRule {
+                    host_start: host_port,
+                    host_end: host_port,
+                    target_ip: Some(ip),
+                    guest_start: target_port,
+                    guest_end: target_port,
+                }
+            }
+            _ => return Err(format!("Format port tidak valid: '{token}'.")),
         };
 
-        let (host_start, host_end) = parse_port_span(host_part, token)?;
-        let (guest_start, guest_end) = parse_port_span(guest_part, token)?;
-
-        if (host_end - host_start) != (guest_end - guest_start) {
-            return Err(format!(
-                "Jumlah port host dan guest tidak sama pada '{token}'."
-            ));
+        if rules.contains(&rule) {
+            continue;
         }
-        if host_start < 1024 {
-            return Err(format!(
-                "Port host {host_start} tidak diizinkan (< 1024 butuh root di Android). Gunakan format host:guest, mis. 8080:{host_start}."
-            ));
+        for p in rule.host_start..=rule.host_end {
+            if used_host_ports.contains(&p) {
+                return Err(format!(
+                    "Port host {p} duplikat — setiap aturan harus memakai port lokal berbeda."
+                ));
+            }
         }
-        if guest_start == 0 {
-            return Err(format!("Port guest tidak boleh 0 pada '{token}'."));
+        for p in rule.host_start..=rule.host_end {
+            used_host_ports.insert(p);
         }
-
-        let rule = PortForwardRule {
-            host_start,
-            host_end,
-            guest_start,
-            guest_end,
-        };
-        if !rules.contains(&rule) {
-            rules.push(rule);
-        }
+        rules.push(rule);
     }
     Ok(rules)
+}
+
+pub fn expand_port_forward_entries(raw: &str) -> Vec<(u16, Option<std::net::Ipv4Addr>, u16)> {
+    let Ok(rules) = parse_port_forward_rules(raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for rule in rules {
+        let count = rule.host_end.saturating_sub(rule.host_start);
+        for offset in 0..=count {
+            out.push((
+                rule.host_start + offset,
+                rule.target_ip,
+                rule.guest_start + offset,
+            ));
+        }
+    }
+    out
 }
 
 pub fn normalize_port_forwards(raw: &str) -> Result<String, String> {
@@ -490,6 +679,8 @@ pub struct VmProfile {
     pub shared_folder_enabled: bool,
     #[serde(default = "default_true")]
     pub auto_bootstrap: bool,
+    #[serde(default = "default_init_mode")]
+    pub init_mode: String,
     #[serde(default)]
     pub extra_env: String,
     #[serde(default)]

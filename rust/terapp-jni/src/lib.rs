@@ -334,19 +334,17 @@ pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeAvfPollInp
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeExtractAndAttachGzipDisk(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeExtractBaseGzip(
     mut env: JNIEnv,
     _cls: JClass,
-    vm_id: JString,
+    distro_id: JString,
     gz_path: JString,
-    dest_file_name: JString,
 ) -> jstring {
-    let id = jstr(&mut env, vm_id);
+    let distro = jstr(&mut env, distro_id);
     let gz = jstr(&mut env, gz_path);
-    let dest = jstr(&mut env, dest_file_name);
     let out = match RUNTIME.get() {
-        Some(rt) => match rt.extract_and_attach_gzip_disk(&id, &gz, &dest) {
-            Ok(vm) => serde_json::json!({ "ok": true, "vm": vm }).to_string(),
+        Some(rt) => match rt.extract_base_gzip(&distro, &gz) {
+            Ok(base) => serde_json::json!({ "ok": true, "base": base }).to_string(),
             Err(e) => err_json(&e),
         },
         None => err_json("runtime not initialized"),
@@ -507,7 +505,7 @@ pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeResizeVmDi
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeRegisterDownloadedDisk(
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeRegisterBaseImage(
     mut env: JNIEnv,
     _cls: JClass,
     distro_id: JString,
@@ -516,8 +514,44 @@ pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeRegisterDo
     let distro = jstr(&mut env, distro_id);
     let path = jstr(&mut env, file_path);
     let out = match RUNTIME.get() {
-        Some(rt) => match rt.register_downloaded_disk(&distro, &path) {
-            Ok(vm) => serde_json::json!({ "ok": true, "vm": vm }).to_string(),
+        Some(rt) => match rt.register_base_image(&distro, &path) {
+            Ok(base) => serde_json::json!({ "ok": true, "base": base }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeImportCustomBase(
+    mut env: JNIEnv,
+    _cls: JClass,
+    name: JString,
+    file_path: JString,
+) -> jstring {
+    let base_name = jstr(&mut env, name);
+    let path = jstr(&mut env, file_path);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.import_custom_base(&base_name, &path) {
+            Ok(base) => serde_json::json!({ "ok": true, "base": base }).to_string(),
+            Err(e) => err_json(&e),
+        },
+        None => err_json("runtime not initialized"),
+    };
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeDeleteBaseImage(
+    mut env: JNIEnv,
+    _cls: JClass,
+    base_id: JString,
+) -> jstring {
+    let id = jstr(&mut env, base_id);
+    let out = match RUNTIME.get() {
+        Some(rt) => match rt.delete_base_image(&id) {
+            Ok(()) => serde_json::json!({ "ok": true }).to_string(),
             Err(e) => err_json(&e),
         },
         None => err_json("runtime not initialized"),
@@ -539,5 +573,15 @@ pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeSetSharedS
             Some(PathBuf::from(raw.trim()))
         };
         rt.set_shared_storage_dir(dir);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_cinux_linux_bridge_TerAppNative_nativeNotifyNetworkChanged(
+    _env: JNIEnv,
+    _cls: JClass,
+) {
+    if let Some(rt) = RUNTIME.get() {
+        rt.notify_network_changed();
     }
 }
