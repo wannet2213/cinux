@@ -246,7 +246,7 @@ pub fn builtin_distro_catalog() -> Vec<DistroCatalogEntry> {
                     .into(),
             ),
             file_name: "debian-docker.ext4.gz".into(),
-            default_cmdline: "init=/umarm-init".into(),
+            default_cmdline: "init=/bin/bash".into(),
             default_memory_mb: 1024,
             default_disk_mb: 2048,
             notes: "Image Debian 12 ARM64 siap pakai dengan Docker untuk kernel UML ARM64 (234 MiB terkompresi, diekstrak otomatis via Rust flate2).".into(),

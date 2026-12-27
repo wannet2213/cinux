@@ -182,8 +182,21 @@ mod tests {
         assert!(args2.contains(&"vec0:transport=fd,fd=3,mac=02:00:00:00:00:01".to_string()));
         assert!(!args2.contains(&"--passt".to_string()));
         assert!(args2.contains(&"root=/dev/ubda".to_string()));
-        assert!(args2.contains(&"init=/umarm-init".to_string()));
-        assert!(!args2.iter().any(|a| a.starts_with("ubd1r=")));
+        assert!(args2.contains(&"init=/bin/bash".to_string()), "args2={args2:?}");
+        assert!(!args2.contains(&"init=/umarm-init".to_string()), "args2={args2:?}");
+        assert!(args2.iter().any(|a| a.starts_with("ubd1r=")));
+
+        let mut deb_raw = deb.clone();
+        deb_raw.auto_bootstrap = false;
+        let (_, args3, _) = build_uml_invocation(
+            &deb_raw,
+            &lib_dir.to_string_lossy(),
+            &data_dir.to_string_lossy(),
+            None,
+        )
+        .unwrap();
+        assert!(args3.contains(&"init=/umarm-init".to_string()), "args3={args3:?}");
+        assert!(!args3.iter().any(|a| a.starts_with("ubd1r=")));
     }
 
     #[test]
@@ -1962,6 +1975,293 @@ UUID=eeee-ffff /data ext4 defaults,nofail 0 2
             "cinux-setup.sh failed /bin/sh -n: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn debian_docker_supports_systemd_fast_and_auto_installs_systemd() {
+        use crate::backend::uml::{build_uml_invocation, generate_uml_boot_script};
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib_dir = dir.path().join("libs");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::write(lib_dir.join("libuml_kernel.so"), b"stub").unwrap();
+        std::fs::write(lib_dir.join("libuml_stub.so"), b"stub").unwrap();
+
+        let disk = dir.path().join("debian-docker.ext4");
+        write_test_ext4_image(&disk);
+
+        let mut vm = sample_vm("deb-sd", "debian-12-uml-docker");
+        vm.disk_path = disk.to_string_lossy().into_owned();
+        vm.cmdline = "init=/umarm-init".into();
+        vm.net_enabled = true;
+        vm.auto_bootstrap = true;
+        vm.init_mode = "systemd_fast".into();
+
+        let (_, args_sd, _) = build_uml_invocation(
+            &vm,
+            &lib_dir.to_string_lossy(),
+            &dir.path().to_string_lossy(),
+            None,
+        )
+        .unwrap();
+        assert!(args_sd.contains(&"init=/bin/bash".to_string()), "args={args_sd:?}");
+        assert!(!args_sd.contains(&"init=/umarm-init".to_string()), "args={args_sd:?}");
+        assert!(args_sd.iter().any(|a| a.starts_with("ubd1r=") && a.ends_with("uml_boot/deb-sd/boot.img")));
+
+        let mut orc_vm = vm.clone();
+        orc_vm.init_mode = "openrc".into();
+        let (_, args_orc, _) = build_uml_invocation(
+            &orc_vm,
+            &lib_dir.to_string_lossy(),
+            &dir.path().to_string_lossy(),
+            None,
+        )
+        .unwrap();
+        assert!(args_orc.contains(&"init=/bin/sh".to_string()), "args={args_orc:?}");
+        assert!(args_orc.iter().any(|a| a.starts_with("ubd1r=") && a.ends_with("uml_boot/deb-sd/boot.img")));
+
+        let sd_online = generate_uml_boot_script(&vm, true, true, 80, 24);
+        assert!(sd_online.contains("ln -s /proc/self/fd /dev/fd"));
+        assert!(sd_online.contains("systemd-machine-id-setup"));
+        assert!(sd_online.contains("policy-rc.d"));
+        assert!(sd_online.contains("apt-get install -y --no-install-recommends"));
+        assert!(sd_online.contains("systemd systemd-sysv dbus"));
+        assert!(sd_online.contains("systemctl enable --now docker"));
+        assert!(sd_online.contains("bila auto-install gagal, jalankan manual"));
+
+        let sd_offline = generate_uml_boot_script(&vm, false, true, 80, 24);
+        assert!(sd_offline.contains("Net sedang MATI"));
+        assert!(!sd_offline.contains("apt-get install -y --no-install-recommends"));
+
+        let mut fast_vm = vm.clone();
+        fast_vm.init_mode = "fast_shell".into();
+        let fast_script = generate_uml_boot_script(&fast_vm, true, true, 80, 24);
+        assert!(fast_script.contains("mount -t cgroup2 none /sys/fs/cgroup"));
+        assert!(fast_script.contains("/proc/cmdline"));
+        assert!(fast_script.contains("ln -s \"$_rdev\" /dev/root"));
+        assert!(sd_online.contains("/proc/cmdline"));
+        assert!(sd_online.contains("ln -s \"$_rdev\" /dev/root"));
+
+        for (label, script) in [
+            ("deb_sd_online", &sd_online),
+            ("deb_sd_offline", &sd_offline),
+            ("deb_fast", &fast_script),
+        ] {
+            let p = dir.path().join(format!("{label}.sh"));
+            std::fs::write(&p, script).unwrap();
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-n", &p.to_string_lossy()])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{label} failed /bin/sh -n: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        for (marker, end_marker, fname) in [
+            (
+                "cat <<'CINUX_SETUP_EOF' > /usr/local/sbin/cinux-setup.sh\n",
+                "\nCINUX_SETUP_EOF\n",
+                "deb-cinux-setup.sh",
+            ),
+            (
+                "cat <<'CINUX_CON_SH_EOF' > /usr/local/sbin/cinux-console.sh\n",
+                "\nCINUX_CON_SH_EOF\n",
+                "deb-cinux-console.sh",
+            ),
+            (
+                "cat <<'CINUX_EMERG_SH_EOF' > /usr/local/sbin/cinux-emergency.sh\n",
+                "\nCINUX_EMERG_SH_EOF\n",
+                "deb-cinux-emergency.sh",
+            ),
+        ] {
+            let start = sd_online.find(marker).unwrap() + marker.len();
+            let end = sd_online[start..].find(end_marker).unwrap() + start;
+            let file_path = dir.path().join(fname);
+            std::fs::write(&file_path, &sd_online[start..end]).unwrap();
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-n", &file_path.to_string_lossy()])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{fname} failed /bin/sh -n: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    fn test_crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    fn build_test_gpt_disk(size_mb: usize, extra_after_root: bool) -> Vec<u8> {
+        let total_lba = (size_mb * 1024 * 1024 / 512) as u64;
+        let mut img = vec![0u8; (total_lba as usize) * 512];
+
+        // Protective MBR
+        img[446 + 4] = 0xEE;
+        img[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&((total_lba - 1) as u32).to_le_bytes());
+        img[510] = 0x55;
+        img[511] = 0xAA;
+
+        let num_entries = 128usize;
+        let entry_size = 128usize;
+        let table_len = num_entries * entry_size;
+        let entries_sectors = (table_len as u64) / 512;
+        let backup_hdr_lba = total_lba - 1;
+        let backup_entries_lba = backup_hdr_lba - entries_sectors;
+        let last_usable_lba = backup_entries_lba - 1;
+
+        let mut table = vec![0u8; table_len];
+        // Part 15 (index 14): EFI at start (LBA 2048..4095)
+        let e15 = 14 * entry_size;
+        table[e15..e15 + 16].fill(0x11);
+        table[e15 + 32..e15 + 40].copy_from_slice(&2048u64.to_le_bytes());
+        table[e15 + 40..e15 + 48].copy_from_slice(&4095u64.to_le_bytes());
+
+        // Part 1 (index 0): ext4 root (LBA 4096..10239)
+        let root_last = if extra_after_root { 10239u64 } else { last_usable_lba };
+        table[0..16].fill(0x22);
+        table[32..40].copy_from_slice(&4096u64.to_le_bytes());
+        table[40..48].copy_from_slice(&root_last.to_le_bytes());
+        let root_off = 4096usize * 512;
+        img[root_off + 1024 + 0x38..root_off + 1024 + 0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+
+        if extra_after_root {
+            // Part 2 (index 1): partition placed after root
+            let e2 = entry_size;
+            table[e2..e2 + 16].fill(0x33);
+            table[e2 + 32..e2 + 40].copy_from_slice(&10240u64.to_le_bytes());
+            table[e2 + 40..e2 + 48].copy_from_slice(&last_usable_lba.to_le_bytes());
+        }
+
+        let entries_crc = test_crc32_ieee(&table);
+        let mut pri = [0u8; 512];
+        pri[0..8].copy_from_slice(b"EFI PART");
+        pri[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        pri[12..16].copy_from_slice(&92u32.to_le_bytes());
+        pri[24..32].copy_from_slice(&1u64.to_le_bytes());
+        pri[32..40].copy_from_slice(&backup_hdr_lba.to_le_bytes());
+        pri[40..48].copy_from_slice(&34u64.to_le_bytes());
+        pri[48..56].copy_from_slice(&last_usable_lba.to_le_bytes());
+        pri[72..80].copy_from_slice(&2u64.to_le_bytes());
+        pri[80..84].copy_from_slice(&(num_entries as u32).to_le_bytes());
+        pri[84..88].copy_from_slice(&(entry_size as u32).to_le_bytes());
+        pri[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+        let pri_crc = test_crc32_ieee(&pri[..92]);
+        pri[16..20].copy_from_slice(&pri_crc.to_le_bytes());
+
+        let mut bak = pri;
+        bak[24..32].copy_from_slice(&backup_hdr_lba.to_le_bytes());
+        bak[32..40].copy_from_slice(&1u64.to_le_bytes());
+        bak[72..80].copy_from_slice(&backup_entries_lba.to_le_bytes());
+        bak[16..20].fill(0);
+        let bak_crc = test_crc32_ieee(&bak[..92]);
+        bak[16..20].copy_from_slice(&bak_crc.to_le_bytes());
+
+        img[512..1024].copy_from_slice(&pri);
+        img[1024..1024 + table_len].copy_from_slice(&table);
+        let bak_e_off = (backup_entries_lba as usize) * 512;
+        img[bak_e_off..bak_e_off + table_len].copy_from_slice(&table);
+        let bak_h_off = (backup_hdr_lba as usize) * 512;
+        img[bak_h_off..bak_h_off + 512].copy_from_slice(&bak);
+        img
+    }
+
+    #[test]
+    fn resize_disk_expands_gpt_and_mbr_root_partitions_and_is_idempotent() {
+        use crate::disk::{expand_root_partition_if_needed, resize_disk};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Valid GPT (EFI part 15 + ext4 root part 1) resized from 8 MiB -> 32 MiB
+        let gpt_path = dir.path().join("debian-nocloud.raw");
+        std::fs::write(&gpt_path, build_test_gpt_disk(8, false)).unwrap();
+        let resized = resize_disk(&gpt_path, 32).unwrap();
+        assert_eq!(resized.size_mb, 32);
+        assert_eq!(resized.root_partition, Some(1));
+
+        let raw = std::fs::read(&gpt_path).unwrap();
+        let total_lba = (raw.len() / 512) as u64;
+        let expected_bak_hdr_lba = total_lba - 1;
+        let expected_bak_entries_lba = expected_bak_hdr_lba - 32;
+        let expected_last_usable = expected_bak_entries_lba - 1;
+        let expected_root_last = 4096 + (((expected_last_usable - 4096 + 1) & !7u64) - 1);
+
+        let pmbr_sectors = u32::from_le_bytes(raw[446 + 12..446 + 16].try_into().unwrap()) as u64;
+        assert_eq!(pmbr_sectors, total_lba - 1);
+
+        let pri = &raw[512..1024];
+        assert_eq!(u64::from_le_bytes(pri[32..40].try_into().unwrap()), expected_bak_hdr_lba);
+        assert_eq!(u64::from_le_bytes(pri[48..56].try_into().unwrap()), expected_last_usable);
+        let mut pri_chk = pri[..92].to_vec();
+        pri_chk[16..20].fill(0);
+        assert_eq!(test_crc32_ieee(&pri_chk), u32::from_le_bytes(pri[16..20].try_into().unwrap()));
+
+        let pri_table = &raw[1024..1024 + 128 * 128];
+        let root_last = u64::from_le_bytes(pri_table[40..48].try_into().unwrap());
+        assert_eq!(root_last, expected_root_last);
+        assert_eq!(test_crc32_ieee(pri_table), u32::from_le_bytes(pri[88..92].try_into().unwrap()));
+
+        let bak_e_off = (expected_bak_entries_lba as usize) * 512;
+        let bak_table = &raw[bak_e_off..bak_e_off + 128 * 128];
+        assert_eq!(pri_table, bak_table);
+
+        let bak_h_off = (expected_bak_hdr_lba as usize) * 512;
+        let bak = &raw[bak_h_off..bak_h_off + 512];
+        assert_eq!(&bak[0..8], b"EFI PART");
+        assert_eq!(u64::from_le_bytes(bak[24..32].try_into().unwrap()), expected_bak_hdr_lba);
+        assert_eq!(u64::from_le_bytes(bak[32..40].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(bak[72..80].try_into().unwrap()), expected_bak_entries_lba);
+        let mut bak_chk = bak[..92].to_vec();
+        bak_chk[16..20].fill(0);
+        assert_eq!(test_crc32_ieee(&bak_chk), u32::from_le_bytes(bak[16..20].try_into().unwrap()));
+
+        // Idempotent second call
+        assert!(!expand_root_partition_if_needed(&gpt_path).unwrap());
+
+        // 2. GPT with another partition after root must refuse expansion safely
+        let gpt_blocked = dir.path().join("gpt-blocked.raw");
+        std::fs::write(&gpt_blocked, build_test_gpt_disk(8, true)).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&gpt_blocked).unwrap();
+        f.set_len(32 * 1024 * 1024).unwrap();
+        drop(f);
+        assert!(!expand_root_partition_if_needed(&gpt_blocked).unwrap());
+
+        // 3. Valid MBR resized from 8 MiB -> 32 MiB
+        let mbr_path = dir.path().join("armbian-mbr.raw");
+        let mut mbr = vec![0u8; 8 * 1024 * 1024];
+        mbr[446 + 4] = 0x83;
+        mbr[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        mbr[446 + 12..446 + 16].copy_from_slice(&12288u32.to_le_bytes());
+        mbr[510] = 0x55;
+        mbr[511] = 0xAA;
+        let root_off = 2048usize * 512;
+        mbr[root_off + 1024 + 0x38..root_off + 1024 + 0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+        std::fs::write(&mbr_path, mbr).unwrap();
+
+        let mbr_resized = resize_disk(&mbr_path, 32).unwrap();
+        assert_eq!(mbr_resized.size_mb, 32);
+        let mbr_raw = std::fs::read(&mbr_path).unwrap();
+        let new_sectors = u32::from_le_bytes(mbr_raw[446 + 12..446 + 16].try_into().unwrap()) as u64;
+        let max_lba = (32u64 * 1024 * 1024) / 512;
+        assert_eq!(new_sectors, (max_lba - 2048) & !7u64);
+        assert!(!expand_root_partition_if_needed(&mbr_path).unwrap());
     }
 
     fn test_inet_checksum(data: &[u8]) -> u16 {

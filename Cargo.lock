@@ -2201,7 +2201,7 @@ dependencies = [
 
 [[package]]
 name = "terapp-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "hex",
@@ -2225,7 +2225,7 @@ dependencies = [
 
 [[package]]
 name = "terapp-jni"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "android_logger",
  "jni",
@@ -2236,14 +2236,14 @@ dependencies = [
 
 [[package]]
 name = "terapp-term"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "vte",
 ]
 
 [[package]]
 name = "terapp-vmm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "tempfile",

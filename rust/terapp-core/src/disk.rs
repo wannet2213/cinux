@@ -46,8 +46,275 @@ pub fn resize_disk(path: &Path, new_size_mb: u64) -> std::io::Result<DiskInfo> {
     let bytes = new_size_mb.max(16) * 1024 * 1024;
     let file = OpenOptions::new().read(true).write(true).open(path)?;
     file.set_len(bytes)?;
+    file.sync_all()?;
     drop(file);
+    let _ = expand_root_partition_if_needed(path);
     Ok(inspect_disk(path))
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+pub fn expand_root_partition_if_needed(path: &Path) -> std::io::Result<bool> {
+    let Some(format) = detect_disk_format(path) else {
+        return Ok(false);
+    };
+    match format.as_str() {
+        "GPT (raw)" => expand_gpt_root_partition(path),
+        "MBR (raw)" => expand_mbr_root_partition(path),
+        _ => Ok(false),
+    }
+}
+
+fn expand_gpt_root_partition(path: &Path) -> std::io::Result<bool> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let file_len = file.metadata()?.len();
+    let total_lba = file_len / 512;
+    if total_lba < 128 {
+        return Ok(false);
+    }
+
+    let mut mbr = [0u8; 512];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut mbr)?;
+
+    let mut pri_hdr = [0u8; 512];
+    file.seek(SeekFrom::Start(512))?;
+    file.read_exact(&mut pri_hdr)?;
+    if &pri_hdr[0..8] != b"EFI PART" {
+        return Ok(false);
+    }
+    let header_size = u32::from_le_bytes(pri_hdr[12..16].try_into().unwrap()) as usize;
+    if !(92..=512).contains(&header_size) {
+        return Ok(false);
+    }
+    let stored_hdr_crc = u32::from_le_bytes(pri_hdr[16..20].try_into().unwrap());
+    let mut hdr_check = pri_hdr[..header_size].to_vec();
+    hdr_check[16..20].fill(0);
+    if crc32_ieee(&hdr_check) != stored_hdr_crc {
+        return Ok(false);
+    }
+
+    let my_lba = u64::from_le_bytes(pri_hdr[24..32].try_into().unwrap());
+    if my_lba != 1 {
+        return Ok(false);
+    }
+    let old_alternate_lba = u64::from_le_bytes(pri_hdr[32..40].try_into().unwrap());
+    let entries_lba = u64::from_le_bytes(pri_hdr[72..80].try_into().unwrap());
+    let num_entries = u32::from_le_bytes(pri_hdr[80..84].try_into().unwrap()) as usize;
+    let entry_size = u32::from_le_bytes(pri_hdr[84..88].try_into().unwrap()) as usize;
+    let stored_entries_crc = u32::from_le_bytes(pri_hdr[88..92].try_into().unwrap());
+
+    if !(1..=1024).contains(&num_entries) || !(128..=512).contains(&entry_size) {
+        return Ok(false);
+    }
+    let Some(table_len) = num_entries.checked_mul(entry_size) else {
+        return Ok(false);
+    };
+    let Some(table_off) = entries_lba.checked_mul(512) else {
+        return Ok(false);
+    };
+    if table_off.saturating_add(table_len as u64) > file_len {
+        return Ok(false);
+    }
+
+    let mut table = vec![0u8; table_len];
+    file.seek(SeekFrom::Start(table_off))?;
+    file.read_exact(&mut table)?;
+    if crc32_ieee(&table) != stored_entries_crc {
+        return Ok(false);
+    }
+
+    let mut root_idx: Option<usize> = None;
+    let mut root_first_lba = 0u64;
+    let mut root_last_lba = 0u64;
+    let mut root_sectors = 0u64;
+    let mut active_starts = Vec::new();
+
+    for i in 0..num_entries {
+        let e = &table[i * entry_size..(i + 1) * entry_size];
+        if e[0..16].iter().all(|&b| b == 0) {
+            continue;
+        }
+        let first_lba = u64::from_le_bytes(e[32..40].try_into().unwrap());
+        let last_lba = u64::from_le_bytes(e[40..48].try_into().unwrap());
+        if first_lba == 0 || last_lba < first_lba {
+            continue;
+        }
+        active_starts.push(first_lba);
+        if let Some(part_off) = first_lba.checked_mul(512) {
+            if has_ext4_magic_at(&mut file, part_off) {
+                let sectors = last_lba.saturating_sub(first_lba).saturating_add(1);
+                if root_idx.is_none() || sectors > root_sectors {
+                    root_idx = Some(i);
+                    root_first_lba = first_lba;
+                    root_last_lba = last_lba;
+                    root_sectors = sectors;
+                }
+            }
+        }
+    }
+
+    let Some(root_i) = root_idx else {
+        return Ok(false);
+    };
+    if active_starts.iter().any(|&s| s > root_first_lba) {
+        return Ok(false);
+    }
+
+    let entries_sectors = (table.len() as u64).div_ceil(512);
+    let new_backup_hdr_lba = total_lba - 1;
+    let Some(new_backup_entries_lba) = new_backup_hdr_lba.checked_sub(entries_sectors) else {
+        return Ok(false);
+    };
+    let Some(new_last_usable_lba) = new_backup_entries_lba.checked_sub(1) else {
+        return Ok(false);
+    };
+    if new_last_usable_lba <= root_first_lba {
+        return Ok(false);
+    }
+
+    let aligned_sectors = (new_last_usable_lba - root_first_lba + 1) & !7u64;
+    if aligned_sectors == 0 {
+        return Ok(false);
+    }
+    let new_root_last_lba = root_first_lba + aligned_sectors - 1;
+    if new_root_last_lba <= root_last_lba.saturating_add(2048)
+        && old_alternate_lba == new_backup_hdr_lba
+    {
+        return Ok(false);
+    }
+    if new_root_last_lba < root_last_lba {
+        return Ok(false);
+    }
+
+    let entry_mut = &mut table[root_i * entry_size..(root_i + 1) * entry_size];
+    entry_mut[40..48].copy_from_slice(&new_root_last_lba.to_le_bytes());
+
+    let new_entries_crc = crc32_ieee(&table);
+    pri_hdr[32..40].copy_from_slice(&new_backup_hdr_lba.to_le_bytes());
+    pri_hdr[48..56].copy_from_slice(&new_last_usable_lba.to_le_bytes());
+    pri_hdr[88..92].copy_from_slice(&new_entries_crc.to_le_bytes());
+    pri_hdr[16..20].fill(0);
+    let new_pri_crc = crc32_ieee(&pri_hdr[..header_size]);
+    pri_hdr[16..20].copy_from_slice(&new_pri_crc.to_le_bytes());
+
+    let mut bak_hdr = pri_hdr;
+    bak_hdr[24..32].copy_from_slice(&new_backup_hdr_lba.to_le_bytes());
+    bak_hdr[32..40].copy_from_slice(&1u64.to_le_bytes());
+    bak_hdr[72..80].copy_from_slice(&new_backup_entries_lba.to_le_bytes());
+    bak_hdr[16..20].fill(0);
+    let new_bak_crc = crc32_ieee(&bak_hdr[..header_size]);
+    bak_hdr[16..20].copy_from_slice(&new_bak_crc.to_le_bytes());
+
+    file.seek(SeekFrom::Start(new_backup_entries_lba * 512))?;
+    file.write_all(&table)?;
+    file.seek(SeekFrom::Start(new_backup_hdr_lba * 512))?;
+    file.write_all(&bak_hdr)?;
+    file.seek(SeekFrom::Start(table_off))?;
+    file.write_all(&table)?;
+    file.seek(SeekFrom::Start(512))?;
+    file.write_all(&pri_hdr)?;
+
+    let mut mbr_changed = false;
+    let pmbr_sectors = (total_lba - 1).min(0xFFFF_FFFF) as u32;
+    for i in 0..4 {
+        let e = &mut mbr[446 + i * 16..446 + (i + 1) * 16];
+        if e[4] == 0xEE {
+            e[12..16].copy_from_slice(&pmbr_sectors.to_le_bytes());
+            mbr_changed = true;
+            break;
+        }
+    }
+    if mbr_changed {
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&mbr)?;
+    }
+
+    file.sync_all()?;
+    Ok(true)
+}
+
+fn expand_mbr_root_partition(path: &Path) -> std::io::Result<bool> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let file_len = file.metadata()?.len();
+    let max_lba = (file_len / 512).min(0xFFFF_FFFF);
+    if max_lba < 128 {
+        return Ok(false);
+    }
+
+    let mut mbr = [0u8; 512];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut mbr)?;
+    if mbr[510] != 0x55 || mbr[511] != 0xAA {
+        return Ok(false);
+    }
+
+    let mut root_idx: Option<usize> = None;
+    let mut root_first_lba = 0u64;
+    let mut root_sectors = 0u64;
+    let mut active_starts = Vec::new();
+
+    for i in 0..4 {
+        let e = &mbr[446 + i * 16..446 + (i + 1) * 16];
+        let part_type = e[4];
+        if part_type == 0xEE || part_type == 0x05 || part_type == 0x0F {
+            return Ok(false);
+        }
+        let first_lba = u32::from_le_bytes(e[8..12].try_into().unwrap()) as u64;
+        let sectors = u32::from_le_bytes(e[12..16].try_into().unwrap()) as u64;
+        if part_type == 0 || first_lba == 0 || sectors == 0 {
+            continue;
+        }
+        active_starts.push(first_lba);
+        if part_type == 0x83 {
+            if let Some(part_off) = first_lba.checked_mul(512) {
+                if has_ext4_magic_at(&mut file, part_off)
+                    && (root_idx.is_none() || sectors > root_sectors)
+                {
+                    root_idx = Some(i);
+                    root_first_lba = first_lba;
+                    root_sectors = sectors;
+                }
+            }
+        }
+    }
+
+    let Some(root_i) = root_idx else {
+        return Ok(false);
+    };
+    if active_starts.iter().any(|&s| s > root_first_lba) {
+        return Ok(false);
+    }
+    if max_lba <= root_first_lba {
+        return Ok(false);
+    }
+
+    let new_sectors = (max_lba - root_first_lba) & !7u64;
+    if new_sectors <= root_sectors.saturating_add(2048) {
+        return Ok(false);
+    }
+
+    let e = &mut mbr[446 + root_i * 16..446 + (root_i + 1) * 16];
+    e[5..8].copy_from_slice(&[0xFE, 0xFF, 0xFF]);
+    e[12..16].copy_from_slice(&(new_sectors as u32).to_le_bytes());
+
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&mbr)?;
+    file.sync_all()?;
+    Ok(true)
 }
 
 pub fn inspect_disk(path: &Path) -> DiskInfo {

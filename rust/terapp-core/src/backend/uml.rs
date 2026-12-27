@@ -234,18 +234,23 @@ fn append_disk_args(
         .split_whitespace()
         .find(|tok| tok.starts_with("init="))
         .map(str::to_owned);
-    if profile.init_mode == "systemd_fast"
-        && profile.auto_bootstrap
-        && profile.distro_id != "debian-12-uml-docker"
-    {
+    if profile.init_mode == "systemd_fast" && profile.auto_bootstrap {
         // Stage 1 runs in /bin/bash as PID 1, configures systemd drop-ins/units, then execs systemd.
         kernel_args.push("init=/bin/bash".into());
-    } else if profile.init_mode == "openrc"
-        && profile.auto_bootstrap
-        && profile.distro_id != "debian-12-uml-docker"
-    {
+    } else if profile.init_mode == "openrc" && profile.auto_bootstrap {
         // Stage 1 runs in /bin/sh as PID 1, configures OpenRC & inittab, then execs /sbin/init.
         kernel_args.push("init=/bin/sh".into());
+    } else if profile.auto_bootstrap {
+        if let Some(init_tok) = explicit_init.filter(|t| t != "init=/umarm-init") {
+            kernel_args.push(init_tok);
+        } else if profile.distro_id.starts_with("debian-")
+            || profile.distro_id.starts_with("armbian-")
+            || profile.distro_id.starts_with("custom-")
+        {
+            kernel_args.push("init=/bin/bash".into());
+        } else {
+            kernel_args.push("init=/bin/sh".into());
+        }
     } else if let Some(init_tok) = explicit_init {
         kernel_args.push(init_tok);
     } else if profile.distro_id == "debian-12-uml-docker" {
@@ -261,12 +266,20 @@ fn append_disk_args(
 }
 
 fn needs_shell_bootstrap(profile: &VmProfile) -> bool {
-    if matches!(profile.init_mode.as_str(), "systemd_fast" | "openrc") {
-        return profile.auto_bootstrap && profile.distro_id != "debian-12-uml-docker";
+    if !profile.auto_bootstrap {
+        return false;
     }
-    profile.auto_bootstrap
-        && profile.distro_id != "debian-12-uml-docker"
-        && !profile.cmdline.contains("init=/umarm-init")
+    if matches!(profile.init_mode.as_str(), "systemd_fast" | "openrc") {
+        return true;
+    }
+    let explicit_init = profile
+        .cmdline
+        .split_whitespace()
+        .find(|tok| tok.starts_with("init="));
+    matches!(
+        explicit_init,
+        None | Some("init=/umarm-init") | Some("init=/bin/bash") | Some("init=/bin/sh")
+    )
 }
 
 pub fn sh_single_quote(s: &str) -> String {
@@ -538,15 +551,37 @@ fi\n"
     }
 }
 
-fn append_resize2fs_block(s: &mut String) {
+fn append_resize2fs_block(s: &mut String, banner_file: Option<&str>) {
+    let sink = banner_file
+        .map(|f| format!(" >> {f}"))
+        .unwrap_or_default();
     s.push_str(
-        r#"if command -v resize2fs >/dev/null 2>&1; then
-  _rdev="$(awk '$2=="/"{print $1; exit}' /proc/mounts 2>/dev/null || true)"
-  case "$_rdev" in
-    /dev/ubd*) resize2fs "$_rdev" >/dev/null 2>&1 || true ;;
-  esac
+        &r#"_rdev="$(awk '$2=="/"{print $1; exit}' /proc/mounts 2>/dev/null || true)"
+case "$_rdev" in
+  /dev/ubd*|/dev/vd*|/dev/sd*) ;;
+  *)
+    _rdev=""
+    for _tok in $(cat /proc/cmdline 2>/dev/null || true); do
+      case "$_tok" in
+        root=/dev/*) _rdev="${_tok#root=}"; break ;;
+      esac
+    done
+    ;;
+esac
+if [ -n "$_rdev" ] && [ -b "$_rdev" ]; then
+  [ -e /dev/root ] || ln -s "$_rdev" /dev/root 2>/dev/null || true
+  if [ -w / ] && command -v resize2fs >/dev/null 2>&1; then
+    _fs_kb_before="$(df -k / 2>/dev/null | awk 'NF>=5 && $NF=="/"{print $(NF-4); exit}' || echo 0)"
+    resize2fs "$_rdev" >/dev/null 2>&1 || true
+    _fs_kb_after="$(df -k / 2>/dev/null | awk 'NF>=5 && $NF=="/"{print $(NF-4); exit}' || echo 0)"
+    if [ "${_fs_kb_after:-0}" -gt $(( ${_fs_kb_before:-0} + 4096 )) ] 2>/dev/null; then
+      _fs_h="$(df -h / 2>/dev/null | awk 'NF>=5 && $NF=="/"{print $(NF-4); exit}' || true)"
+      printf '\033[1;32m[Cinux]\033[0m Storage root diperluas otomatis ke %s (%s)\n' "${_fs_h:-${_fs_kb_after}K}" "$_rdev"__CINUX_SINK__
+    fi
+  fi
 fi
-"#,
+"#
+        .replace("__CINUX_SINK__", &sink),
     );
 }
 
@@ -660,7 +695,7 @@ grep -q ' /dev/pts ' /proc/mounts 2>/dev/null || mount -t devpts devpts /dev/pts
 grep -q ' /dev/shm ' /proc/mounts 2>/dev/null || mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true\n\
 : > /run/cinux-banner.txt\n",
     );
-    append_resize2fs_block(s);
+    append_resize2fs_block(s, Some("/run/cinux-banner.txt"));
     s.push_str("ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || true\n");
     append_cinux_clip_install(s);
     append_extra_env_block(s, &profile.extra_env);
@@ -683,6 +718,11 @@ fi\n"
     s.push_str(&format!(
         "printf '\\033[1;32m[Cinux]\\033[0m {mode_banner}\\n' >> /run/cinux-banner.txt\n"
     ));
+    s.push_str(
+        "if command -v dockerd >/dev/null 2>&1 && { [ -e /lib/systemd/system/docker.service ] || [ -e /usr/lib/systemd/system/docker.service ]; } && [ ! -e /etc/systemd/system/multi-user.target.wants/docker.service ]; then\n\
+  printf '\\033[1;36m[Cinux]\\033[0m Docker terdeteksi — aktifkan layanan: systemctl enable --now docker\\n' >> /run/cinux-banner.txt\n\
+fi\n",
+    );
     let startup = profile.startup_cmd.trim();
     if !startup.is_empty() {
         s.push_str(&format!("{startup}\n"));
@@ -822,7 +862,11 @@ fn generate_fast_shell_body(
     hostname: &str,
 ) -> String {
     let mut s = String::new();
-    append_resize2fs_block(&mut s);
+    append_resize2fs_block(&mut s, None);
+    s.push_str(
+        "mkdir -p /sys/fs/cgroup 2>/dev/null || true\n\
+grep -q ' /sys/fs/cgroup ' /proc/mounts 2>/dev/null || mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null || true\n",
+    );
     append_cinux_clip_install(&mut s);
     append_extra_env_block(&mut s, &profile.extra_env);
     append_shared_storage_block(&mut s, profile, shared_storage_active, None);
@@ -899,6 +943,7 @@ export LANG=C.UTF-8\n\
 mkdir -p /proc /sys /dev/pts /run /tmp /dev/shm 2>/dev/null || true\n\
 chmod 1777 /tmp /dev/shm 2>/dev/null || true\n\
 grep -q ' /proc ' /proc/mounts 2>/dev/null || mount -t proc proc /proc 2>/dev/null || true\n\
+[ -e /dev/fd ] || ln -s /proc/self/fd /dev/fd 2>/dev/null || true\n\
 grep -q ' /sys ' /proc/mounts 2>/dev/null || mount -t sysfs sysfs /sys 2>/dev/null || true\n\
 grep -q ' /dev/pts ' /proc/mounts 2>/dev/null || mount -t devpts devpts /dev/pts 2>/dev/null || true\n\
 grep -q ' /run ' /proc/mounts 2>/dev/null || mount -t tmpfs tmpfs /run 2>/dev/null || true\n\
@@ -968,17 +1013,55 @@ ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || true\n"
         dns_list.iter().map(|d| format!("DNS={d}\n")).collect()
     };
 
+    append_resize2fs_block(&mut s, None);
     s.push_str(
         "_SD_BIN=\"\"\n\
 if [ -x /lib/systemd/systemd ]; then\n\
   _SD_BIN=/lib/systemd/systemd\n\
 elif [ -x /usr/lib/systemd/systemd ]; then\n\
   _SD_BIN=/usr/lib/systemd/systemd\n\
-fi\n\
-if [ -n \"$_SD_BIN\" ] && [ -w /etc ]; then\n",
+fi\n",
     );
+    if net_enabled {
+        s.push_str("if [ -z \"$_SD_BIN\" ] && [ -w /etc ] && command -v apt-get >/dev/null 2>&1; then\n");
+        s.push_str(
+            "  printf '\\033[1;36m[Cinux]\\033[0m Paket systemd belum terpasang di image ini — memasang systemd, systemd-sysv & dbus otomatis via apt (sekali saat boot pertama)...\\n'\n",
+        );
+        append_network_block(&mut s, profile, true, None);
+        s.push_str(
+            "  _CINUX_POLICY_RC=0\n\
+  if [ ! -e /usr/sbin/policy-rc.d ]; then\n\
+    mkdir -p /usr/sbin 2>/dev/null || true\n\
+    printf '#!/bin/sh\\nexit 101\\n' > /usr/sbin/policy-rc.d 2>/dev/null || true\n\
+    chmod 755 /usr/sbin/policy-rc.d 2>/dev/null || true\n\
+    _CINUX_POLICY_RC=1\n\
+  fi\n\
+  DEBIAN_FRONTEND=noninteractive apt-get update </dev/null || true\n\
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold systemd systemd-sysv dbus </dev/null || true\n\
+  if [ \"$_CINUX_POLICY_RC\" -eq 1 ]; then\n\
+    rm -f /usr/sbin/policy-rc.d 2>/dev/null || true\n\
+  fi\n\
+  sync 2>/dev/null || true\n\
+  if [ -x /lib/systemd/systemd ]; then\n\
+    _SD_BIN=/lib/systemd/systemd\n\
+  elif [ -x /usr/lib/systemd/systemd ]; then\n\
+    _SD_BIN=/usr/lib/systemd/systemd\n\
+  fi\n\
+fi\n",
+        );
+    } else {
+        s.push_str(
+            "if [ -z \"$_SD_BIN\" ] && [ -w /etc ] && command -v apt-get >/dev/null 2>&1; then\n\
+  printf '\\033[1;33m[Cinux]\\033[0m Paket systemd belum terpasang & Net sedang MATI — aktifkan Net lalu restart VM untuk auto-install systemd, atau jalankan manual: apt-get update && apt-get install -y systemd systemd-sysv dbus\\n'\n\
+fi\n",
+        );
+    }
+    s.push_str("if [ -n \"$_SD_BIN\" ] && [ -w /etc ]; then\n");
     s.push_str(&format!(
         "  printf '%s\\n' {q_hostname} > /etc/hostname 2>/dev/null || true\n\
+  if [ ! -s /etc/machine-id ] && command -v systemd-machine-id-setup >/dev/null 2>&1; then\n\
+    systemd-machine-id-setup >/dev/null 2>&1 || true\n\
+  fi\n\
   mkdir -p /etc/systemd/system.conf.d /etc/systemd/journald.conf.d /etc/systemd/network /etc/systemd/system/multi-user.target.wants /etc/systemd/system-generators /etc/udev/rules.d /etc/profile.d /usr/local/sbin 2>/dev/null || true\n\
   ln -sfn /dev/null /etc/systemd/system-generators/systemd-gpt-auto-generator 2>/dev/null || true\n\
   cat <<'CINUX_UDEV_EOF' > /etc/udev/rules.d/60-cinux-ubd.rules\n\
@@ -1134,7 +1217,11 @@ CINUX_SVC_EMERG_EOF
   printf '\033[1;36m[Cinux]\033[0m Memulai systemd (mode Systemd Fast)...\n'
   exec "$_SD_BIN" --unit=multi-user.target
 fi
-printf '\033[1;33m[Cinux]\033[0m systemd tidak ditemukan atau disk read-only — lanjut dengan Fast Shell.\n'
+if [ -w /etc ] && command -v apt-get >/dev/null 2>&1; then
+  printf '\033[1;33m[Cinux]\033[0m systemd tidak ditemukan (bila auto-install gagal, jalankan manual: apt-get update && apt-get install -y systemd systemd-sysv dbus) — lanjut dengan Fast Shell.\n'
+else
+  printf '\033[1;33m[Cinux]\033[0m systemd tidak ditemukan atau disk read-only — lanjut dengan Fast Shell.\n'
+fi
 "#,
     );
     s.push_str(&generate_fast_shell_body(
@@ -1196,6 +1283,10 @@ impl VmBackend for UmlBackend {
         };
 
         cleanup_stale_uml_tmp(&uml_tmp);
+
+        if !profile.disk_readonly && !profile.disk_path.trim().is_empty() {
+            let _ = crate::disk::expand_root_partition_if_needed(Path::new(profile.disk_path.trim()));
+        }
 
         let (program, args, envs) = build_uml_invocation(
             profile,

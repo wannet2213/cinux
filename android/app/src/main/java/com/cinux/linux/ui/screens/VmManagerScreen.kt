@@ -973,11 +973,8 @@ private fun CreateVmDialog(
                     )
                 }
 
-                if (selectedEntry != null &&
-                    selectedEntry.id != "alpine-uml-instant" &&
-                    selectedEntry.id != "debian-12-uml-docker"
-                ) {
-                    Text("Mode Init", color = TerAppColors.TextMuted, fontSize = 11.sp)
+                if (selectedEntry != null && selectedEntry.id != "alpine-uml-instant") {
+                    Text("Mode Init (PID 1)", color = TerAppColors.TextMuted, fontSize = 11.sp)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -992,6 +989,30 @@ private fun CreateVmDialog(
                             initMode = "systemd_fast"
                         }
                     }
+                    Text(
+                        buildString {
+                            append(
+                                when (initMode) {
+                                    "openrc" -> "PID 1 init + OpenRC asli (rc-service, rc-status, rc-update) dengan auto-mount vec0, /sdcard/cinux & resize2fs."
+                                    "systemd_fast" -> "PID 1 systemd asli (systemctl & journalctl) + optimasi boot cepat, journal RAM, vec0, /sdcard/cinux & auto-login root."
+                                    else -> "Boot ~1 detik tanpa init manager (paling ringan)."
+                                }
+                            )
+                            if (selectedEntry.id == "debian-12-uml-docker" && initMode == "systemd_fast") {
+                                append("\nImage Debian 12 + Docker belum menyertakan systemd; Cinux akan memasang systemd otomatis via apt saat boot pertama (butuh Net aktif).")
+                            }
+                        },
+                        color = TerAppColors.TextMuted,
+                        fontSize = 10.sp,
+                        lineHeight = 14.sp
+                    )
+                } else if (selectedEntry != null) {
+                    Text(
+                        "Mode Init: Fast Shell (initramfs RAM)",
+                        color = TerAppColors.TextMuted,
+                        fontSize = 10.sp,
+                        lineHeight = 14.sp
+                    )
                 }
 
                 Text("Backend Virtualisasi", color = TerAppColors.TextMuted, fontSize = 11.sp)
@@ -1041,7 +1062,7 @@ private fun CreateVmDialog(
                             memMb.toInt(),
                             diskMb.coerceAtLeast(minDiskForSelected).toInt(),
                             entry.id != "alpine-uml-instant",
-                            if (entry.id == "alpine-uml-instant" || entry.id == "debian-12-uml-docker") {
+                            if (entry.id == "alpine-uml-instant") {
                                 "fast_shell"
                             } else {
                                 initMode
@@ -1360,7 +1381,7 @@ private fun VmSettingsDialog(
                                 }
                             }
                             Text(
-                                "Setelah file disk diperbesar, perluas partisi di dalam Linux via growpart / resize2fs.",
+                                "Partisi GPT/MBR & filesystem ext4 diperluas otomatis saat VM dijalankan.",
                                 color = TerAppColors.TextMuted,
                                 fontSize = 10.sp,
                                 lineHeight = 14.sp
@@ -1619,21 +1640,41 @@ private fun VmSettingsDialog(
                             }
                             BackendChip("OpenRC", initMode == "openrc") {
                                 initMode = "openrc"
+                                autoBootstrap = true
                             }
                             BackendChip("Systemd Fast", initMode == "systemd_fast") {
                                 initMode = "systemd_fast"
+                                autoBootstrap = true
                             }
                         }
                         Text(
-                            when (initMode) {
-                                "openrc" -> "PID 1 init + OpenRC asli (rc-service, rc-status, rc-update) dengan auto-mount vec0, /sdcard/cinux & resize2fs."
-                                "systemd_fast" -> "PID 1 systemd asli (systemctl & journalctl) + optimasi boot cepat, journal RAM, vec0, /sdcard/cinux & auto-login root."
-                                else -> "Boot ~1 detik tanpa init manager (paling ringan)."
+                            buildString {
+                                append(
+                                    when (initMode) {
+                                        "openrc" -> "PID 1 init + OpenRC asli (rc-service, rc-status, rc-update) dengan auto-mount vec0, /sdcard/cinux & resize2fs."
+                                        "systemd_fast" -> "PID 1 systemd asli (systemctl & journalctl) + optimasi boot cepat, journal RAM, vec0, /sdcard/cinux & auto-login root."
+                                        else -> "Boot ~1 detik tanpa init manager (paling ringan)."
+                                    }
+                                )
+                                if (vm.distroId == "debian-12-uml-docker" && initMode == "systemd_fast") {
+                                    append("\nImage Debian 12 + Docker belum menyertakan systemd; Cinux akan memasang systemd otomatis via apt saat boot pertama (butuh Net aktif).")
+                                }
+                                if (initMode != "fast_shell" && autoBootstrap) {
+                                    append("\nParameter init= pada Kernel Cmdline dikelola otomatis saat Mode Init Systemd Fast / OpenRC + Auto-Bootstrap aktif.")
+                                }
                             },
                             color = TerAppColors.TextMuted,
                             fontSize = 10.sp,
                             lineHeight = 14.sp
                         )
+                        if (initMode != "fast_shell" && !autoBootstrap) {
+                            Text(
+                                "Auto-Bootstrap perlu aktif agar Mode Init Systemd Fast / OpenRC berjalan.",
+                                color = TerAppColors.Amber,
+                                fontSize = 10.sp,
+                                lineHeight = 14.sp
+                            )
+                        }
                         SettingSwitchRow(
                             title = "Auto-Bootstrap (Net, DNS & TTY)",
                             subtitle = "Otomatis mount /proc, /sys, /dev/pts, konfigurasi vec0, DNS, dan setsid /dev/tty0 saat boot",

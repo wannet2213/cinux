@@ -4,7 +4,7 @@
 
 # Cinux — ARM64 Linux VM, Android Terminal & Remote VPS (Rust + Android)
 
-**Cinux** (`com.cinux.linux`, v0.1.0) adalah aplikasi Android ARM64 (`arm64-v8a`, Android 10+ / API 29+) dengan **engine inti murni berbahasa Rust** (`libterapp_core.so`, 16 KB page-aligned) dan **UI tipis Kotlin Jetpack Compose**. Cinux menggabungkan **VM Linux ARM64 asli tanpa root**, **emulator terminal Android bergaya Termux**, dan **klien Remote VPS (SSH, Mosh, Telnet, SFTP, Snippets)** dalam satu aplikasi.
+**Cinux** (`com.cinux.linux`, v0.1.1) adalah aplikasi Android ARM64 (`arm64-v8a`, Android 10+ / API 29+) dengan **engine inti murni berbahasa Rust** (`libterapp_core.so`, 16 KB page-aligned) dan **UI tipis Kotlin Jetpack Compose**. Cinux menggabungkan **VM Linux ARM64 asli tanpa root**, **emulator terminal Android bergaya Termux**, dan **klien Remote VPS (SSH, Mosh, Telnet, SFTP, Snippets)** dalam satu aplikasi.
 
 ## Fitur Utama
 
